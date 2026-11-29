@@ -57,15 +57,6 @@ impl CellEdit {
         edit
     }
 
-    /// The number of addressable nibbles in the cell.
-    pub fn nibble_count(&self) -> usize {
-        if self.offset_visible {
-            EVENT_NIBBLES + OFFSET_NIBBLES
-        } else {
-            EVENT_NIBBLES
-        }
-    }
-
     /// The value of macro-call byte `index`, if both nibbles are present.
     pub fn event_byte(&self, index: usize) -> Option<u8> {
         let hi = self.event.get(index * 2).copied().flatten()?;

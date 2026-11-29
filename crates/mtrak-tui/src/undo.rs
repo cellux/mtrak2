@@ -3,8 +3,8 @@
 /// A snapshot-based undo/redo stack with a fixed capacity (decision D-016).
 ///
 /// Snapshots are pushed by mutating operations. The oldest snapshot is dropped
-/// once the cap is reached, so only the most recent [`UndoStack::capacity`]
-/// operations can be undone.
+/// once the cap is reached, so only the most recent `cap` operations can be
+/// undone.
 #[derive(Clone, Debug)]
 pub struct UndoStack<T> {
     past: Vec<T>,
@@ -22,19 +22,9 @@ impl<T> UndoStack<T> {
         }
     }
 
-    /// The configured capacity.
-    pub fn capacity(&self) -> usize {
-        self.cap
-    }
-
     /// The number of undo steps currently available.
     pub fn undo_len(&self) -> usize {
         self.past.len()
-    }
-
-    /// The number of redo steps currently available.
-    pub fn redo_len(&self) -> usize {
-        self.future.len()
     }
 
     /// Whether an undo is available.

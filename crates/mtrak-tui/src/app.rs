@@ -611,11 +611,6 @@ impl App {
         self.record_step
     }
 
-    /// Sets the session-local recording step.
-    pub fn set_record_step(&mut self, step: u8) {
-        self.record_step = step;
-    }
-
     /// The session-local keyboard/input transpose in semitones.
     pub fn transpose(&self) -> i32 {
         self.transpose
@@ -653,11 +648,6 @@ impl App {
     /// The selection, if any.
     pub fn selection(&self) -> Option<Selection> {
         self.selection
-    }
-
-    /// Whether the selected scale is chromatic.
-    pub fn note_chromatic(&self) -> bool {
-        self.effective_settings().is_chromatic()
     }
 
     fn pattern_geometry(&self) -> (usize, usize) {
@@ -814,12 +804,12 @@ impl App {
         let Some(slot) = self.pattern().slot(row, track) else {
             return render_cell("········", Some("0000"), self.offsets_visible);
         };
-        let event = match slot.event {
+        let field = match slot.event {
             None => "········".to_string(),
             Some(call) => self.render_call(row, track, call),
         };
         let offset = format!("{:04X}", slot.offset);
-        render_cell(&event, Some(&offset), self.offsets_visible)
+        render_cell(&field, Some(&offset), self.offsets_visible)
     }
 
     /// The eight-cell event field for one committed macro call.
@@ -2585,11 +2575,6 @@ impl App {
         self.code_scroll
     }
 
-    /// Sets the Code viewport scroll offset.
-    pub fn set_code_scroll(&mut self, scroll: usize) {
-        self.code_scroll = scroll;
-    }
-
     fn accept_chooser(&mut self) {
         let Some(chooser) = self.chooser.take() else {
             return;
@@ -2874,11 +2859,6 @@ impl App {
         self.repl_clear_undo();
     }
 
-    /// Stops playback and releases all notes.
-    pub fn repl_stop_playback(&mut self) {
-        self.stop_playback_and_release();
-    }
-
     /// Starts playback from a requested pattern and row without changing the
     /// selected-main project metadata.
     pub fn repl_play(&mut self, pattern: Option<u8>, row: Option<usize>) -> Result<(), String> {
@@ -2909,11 +2889,6 @@ impl App {
         self.sync_edit();
         self.after_pattern_change();
         self.repl_mark_mutated();
-    }
-
-    /// Re-selects a pattern after a deletion changed its geometry.
-    pub fn repl_select_pattern(&mut self, id: PatternId) {
-        self.select_pattern(id);
     }
 
     /// Returns a conflict message when the code editor buffer differs from the
@@ -2955,33 +2930,6 @@ impl App {
         self.macros_dirty = false;
         if self.module_id == id {
             self.code = CodeEditor::from_text(&source);
-            self.code_scroll = 0;
-        }
-        self.repl_mark_mutated();
-        Ok(())
-    }
-
-    /// Deletes a user module from the REPL.
-    pub fn repl_delete_module(&mut self, id: u8) -> Result<(), String> {
-        if id == 0 {
-            return Err("module 00 cannot be deleted".to_string());
-        }
-        if let Some(conflict) = self.repl_editor_conflict(id) {
-            return Err(conflict);
-        }
-        let mut modules = self.project.modules.clone();
-        modules.remove(&id);
-        let commands = match self.macro_source.as_mut() {
-            Some(source) => source.reload(&modules)?,
-            None => return Err("no macro runtime is available".to_string()),
-        };
-        self.project.modules.remove(&id);
-        self.project_commands = commands;
-        self.macros_dirty = false;
-        if self.module_id == id {
-            self.module_id = 0;
-            self.code =
-                CodeEditor::from_text(&self.project.modules.get(&0).cloned().unwrap_or_default());
             self.code_scroll = 0;
         }
         self.repl_mark_mutated();

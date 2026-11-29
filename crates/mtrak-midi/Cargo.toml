@@ -9,8 +9,10 @@ description = "Portable MIDI backend abstraction for mtrak (real-time output/inp
 
 [dependencies]
 mtrak-core.workspace = true
-mtrak-engine.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+mtrak-engine.workspace = true
 
 [features]
 default = []

@@ -180,3 +180,27 @@ test:
 ## HANDOFF
 
 No pending work. All six phases are complete and the verification gate passes.
+
+## 2026-11-29 — Cleanup/simplification pass
+
+Removed code that the redesign left unused, and tightened a few names:
+
+- `mtrak-core`: dropped `EventError::InvalidWire`, `Event::is_empty`,
+  `ChannelMessage::new`, `ChannelMessage::inline_hex` (+ `push_hex_byte`),
+  `ChannelKind::name`, `modules::is_setup`, and `modules::is_user_module`.
+- `mtrak-engine`: dropped `MacroRuntime::fennel_version`, `Engine::set_max_tick`,
+  and the unused engine `Sink` trait/`Engine::set_sink`/`sink` field; renamed
+  `MacroError::ReservedMacro` to `MacroError::UndefinedMacro`; collapsed the
+  duplicate `pattern_with_macro` test helper onto `pattern_with_call`.
+- `mtrak-midi`: dropped `EngineSink` (and its `manager`/`manager_mut`
+  accessors); moved the now test-only `mtrak-engine` dependency to
+  `[dev-dependencies]`.
+- `mtrak-midi-io`: dropped `smf::is_fallback`.
+- `mtrak-repl`: dropped the leftover `channel_kind_name`/`channel_kind_from_name`
+  and the `_event_type_marker` dead-code shim.
+- `mtrak-tui`: dropped `App::{set_record_step, note_chromatic, set_code_scroll,
+  repl_stop_playback, repl_select_pattern, repl_delete_module}`,
+  `CellEdit::nibble_count`, and `UndoStack::{capacity, redo_len}`; renamed a
+  stale `event` local in `cell_display` to `field`.
+
+`make verify` (fmt-check + clippy `-D warnings` + workspace tests) is green.

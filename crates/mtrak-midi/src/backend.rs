@@ -10,7 +10,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use mtrak_core::event::Event;
-use mtrak_engine::scheduler::Sink;
 
 /// Errors from the MIDI backend layer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -161,34 +160,6 @@ impl<B: MidiBackend> OutputManager<B> {
             Ok(bytes) => self.send_bytes(&bytes),
             Err(_) => Ok(()),
         }
-    }
-}
-
-/// An [`mtrak_engine::scheduler::Sink`] that streams events to a manager.
-pub struct EngineSink<B: MidiBackend> {
-    manager: OutputManager<B>,
-}
-
-impl<B: MidiBackend> EngineSink<B> {
-    /// Wraps `manager` as an engine sink.
-    pub fn new(manager: OutputManager<B>) -> Self {
-        EngineSink { manager }
-    }
-
-    /// The wrapped manager.
-    pub fn manager(&self) -> &OutputManager<B> {
-        &self.manager
-    }
-
-    /// Mutable access to the wrapped manager.
-    pub fn manager_mut(&mut self) -> &mut OutputManager<B> {
-        &mut self.manager
-    }
-}
-
-impl<B: MidiBackend + 'static> Sink for EngineSink<B> {
-    fn emit(&mut self, _tick: u64, event: &Event) {
-        let _ = self.manager.send_event(event);
     }
 }
 

@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use mlua::{Lua, Scope, Table, Value};
 
 use mtrak_core::composition::PatternId;
-use mtrak_core::event::{ChannelKind, ChannelMessage, Event};
 use mtrak_core::settings::Scale;
 use mtrak_engine::fennel::FennelCompiler;
 use mtrak_tui::App;
@@ -1067,34 +1066,3 @@ fn value_to_seed(value: Value) -> mlua::Result<u64> {
         )),
     }
 }
-
-/// A channel kind name used by `mtrak.events`.
-pub fn channel_kind_name(kind: ChannelKind) -> &'static str {
-    match kind {
-        ChannelKind::NoteOff => "note-off",
-        ChannelKind::NoteOn => "note-on",
-        ChannelKind::PolyAftertouch => "poly-aftertouch",
-        ChannelKind::ControlChange => "control-change",
-        ChannelKind::ProgramChange => "program-change",
-        ChannelKind::ChannelAftertouch => "channel-aftertouch",
-        ChannelKind::PitchBend => "pitch-bend",
-    }
-}
-
-/// A channel kind parsed from its name.
-pub fn channel_kind_from_name(name: &str) -> Option<ChannelKind> {
-    match name {
-        "note-off" => Some(ChannelKind::NoteOff),
-        "note-on" => Some(ChannelKind::NoteOn),
-        "poly-aftertouch" => Some(ChannelKind::PolyAftertouch),
-        "control-change" => Some(ChannelKind::ControlChange),
-        "program-change" => Some(ChannelKind::ProgramChange),
-        "channel-aftertouch" => Some(ChannelKind::ChannelAftertouch),
-        "pitch-bend" => Some(ChannelKind::PitchBend),
-        _ => None,
-    }
-}
-
-/// Unused helper to keep the event type in scope for tests.
-#[allow(dead_code)]
-fn _event_type_marker(_: ChannelMessage, _: Event) {}

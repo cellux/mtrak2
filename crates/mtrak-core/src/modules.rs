@@ -37,16 +37,6 @@ pub fn builtin_module(id: u8) -> Option<&'static str> {
 /// The setup/library module ID.
 pub const SETUP: u8 = 0x00;
 
-/// Whether `id` is the setup/library module.
-pub fn is_setup(id: u8) -> bool {
-    id == SETUP
-}
-
-/// Whether `id` is a user-authorable module (`40`–`FF`).
-pub fn is_user_module(id: u8) -> bool {
-    (0x40..=0xFF).contains(&id)
-}
-
 /// Whether `id` is in the built-in module range (`01`–`3F`).
 pub fn is_builtin_module(id: u8) -> bool {
     (0x01..=0x3F).contains(&id)

@@ -32,9 +32,6 @@ pub enum EventError {
     /// A channel number outside `0..=15` was supplied.
     #[error("channel out of range: {0}")]
     ChannelOutOfRange(u8),
-    /// The byte sequence is not a valid MIDI/SMF event form.
-    #[error("invalid event bytes: {0}")]
-    InvalidWire(String),
 }
 
 /// The seven channel-voice message types.
@@ -91,19 +88,6 @@ impl ChannelKind {
             _ => 2,
         }
     }
-
-    /// A short human-readable name.
-    pub fn name(self) -> &'static str {
-        match self {
-            ChannelKind::NoteOff => "note-off",
-            ChannelKind::NoteOn => "note-on",
-            ChannelKind::PolyAftertouch => "poly-aftertouch",
-            ChannelKind::ControlChange => "control-change",
-            ChannelKind::ProgramChange => "program-change",
-            ChannelKind::ChannelAftertouch => "channel-aftertouch",
-            ChannelKind::PitchBend => "pitch-bend",
-        }
-    }
 }
 
 /// A channel-voice message with per-field presence flags.
@@ -123,16 +107,6 @@ pub struct ChannelMessage {
 }
 
 impl ChannelMessage {
-    /// Creates a message with all fields omitted.
-    pub fn new(kind: ChannelKind) -> Self {
-        ChannelMessage {
-            kind,
-            channel: None,
-            data1: None,
-            data2: None,
-        }
-    }
-
     /// Creates a fully specified message.
     pub fn with_data(kind: ChannelKind, channel: u8, data1: u8, data2: Option<u8>) -> Self {
         ChannelMessage {
@@ -194,30 +168,6 @@ impl ChannelMessage {
             data1: Some(data[0]),
             data2: if need == 2 { Some(data[1]) } else { None },
         })
-    }
-
-    /// Renders the message as inline hexadecimal, using `·` for absent nibbles.
-    ///
-    /// The length is `2 + 2 * data_len` characters; the TUI pads this to its
-    /// fixed column width.
-    pub fn inline_hex(&self) -> String {
-        let mut out = String::new();
-        match self.channel {
-            Some(c) => out.push_str(&format!("{:X}{:X}", self.kind.status_nibble(), c & 0x0F)),
-            None => out.push_str("··"),
-        }
-        push_hex_byte(&mut out, self.data1);
-        if self.kind.data_len() == 2 {
-            push_hex_byte(&mut out, self.data2);
-        }
-        out
-    }
-}
-
-fn push_hex_byte(out: &mut String, byte: Option<u8>) {
-    match byte {
-        Some(b) => out.push_str(&format!("{b:02X}")),
-        None => out.push_str("··"),
     }
 }
 
@@ -527,11 +477,6 @@ pub enum Event {
 }
 
 impl Event {
-    /// Whether this is an empty slot.
-    pub fn is_empty(&self) -> bool {
-        matches!(self, Event::Empty)
-    }
-
     /// Whether this event is a complete, emittable MIDI message.
     pub fn is_complete(&self) -> bool {
         match self {
@@ -818,21 +763,6 @@ mod tests {
         assert!(macro_id::is_user(0xFF));
         assert!(!macro_id::is_user(macro_id::SETUP));
         assert!(!macro_id::is_builtin(macro_id::SETUP));
-    }
-
-    #[test]
-    fn inline_hex_uses_dots_for_absent_nibbles() {
-        let partial = ChannelMessage {
-            kind: ChannelKind::NoteOn,
-            channel: Some(1),
-            data1: None,
-            data2: Some(0),
-        };
-        assert_eq!(partial.inline_hex(), "91··00");
-        let empty_prefix = ChannelMessage::new(ChannelKind::ControlChange);
-        assert_eq!(empty_prefix.inline_hex(), "··".to_owned() + "····");
-        let program = ChannelMessage::with_data(ChannelKind::ProgramChange, 0, 5, None);
-        assert_eq!(program.inline_hex(), "C005");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use mtrak_engine::scheduler::{Engine, TimedEvent};
 
 use crate::metadata::{
     assemble_chunks, decode_project, encode_chunks, encode_project, fallback_marker,
-    is_fallback_marker, parse_metadata_chunk, MetadataChunk, MetadataError, TrackerProject,
+    parse_metadata_chunk, MetadataChunk, MetadataError, TrackerProject,
 };
 
 /// Errors from MIDI file operations.
@@ -706,12 +706,6 @@ fn meta_from_midly(meta: &MetaMessage<'_>) -> Option<Event> {
         },
     };
     Some(Event::Meta(meta))
-}
-
-/// Whether a loaded file's fallback track should be ignored (always true when
-/// metadata is present; provided for callers that inspect raw tracks).
-pub fn is_fallback(data: &[u8]) -> bool {
-    is_fallback_marker(data)
 }
 
 #[cfg(test)]

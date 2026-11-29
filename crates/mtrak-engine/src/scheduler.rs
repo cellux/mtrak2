@@ -24,12 +24,6 @@ pub struct TimedEvent {
     pub event: Event,
 }
 
-/// A real-time or recording destination for engine output.
-pub trait Sink {
-    /// Receives an event at `tick`.
-    fn emit(&mut self, tick: Ticks, event: &Event);
-}
-
 /// Default safety bound on the number of ticks a run may advance.
 pub const DEFAULT_MAX_TICK: Ticks = 10_000_000;
 
@@ -79,7 +73,6 @@ pub struct Engine {
     composition: Composition,
     tempo: TempoMap,
     tick: Ticks,
-    max_tick: Ticks,
     max_instances: usize,
     overflowed: bool,
     next_id: u64,
@@ -87,7 +80,6 @@ pub struct Engine {
     macros: Vec<MacroInstance>,
     factory: Option<Box<dyn MacroFactory>>,
     builtins: Option<MacroRuntime>,
-    sink: Option<Box<dyn Sink>>,
     output: Vec<TimedEvent>,
     diagnostics: Vec<String>,
 }
@@ -100,7 +92,6 @@ impl Engine {
             composition,
             tempo,
             tick: 0,
-            max_tick: DEFAULT_MAX_TICK,
             max_instances: DEFAULT_MAX_INSTANCES,
             overflowed: false,
             next_id: 1,
@@ -108,7 +99,6 @@ impl Engine {
             macros: Vec::new(),
             factory: None,
             builtins: None,
-            sink: None,
             output: Vec::new(),
             diagnostics: Vec::new(),
         }
@@ -149,11 +139,6 @@ impl Engine {
         self.overflowed
     }
 
-    /// Sets the run safety bound.
-    pub fn set_max_tick(&mut self, max_tick: Ticks) {
-        self.max_tick = max_tick;
-    }
-
     /// Sets the bound on how many patterns may run at once.
     pub fn set_max_instances(&mut self, max_instances: usize) {
         self.max_instances = max_instances;
@@ -174,11 +159,6 @@ impl Engine {
         // starts from the same point and is reproducible.
         factory.set_seed(self.composition.seed());
         self.factory = Some(factory);
-    }
-
-    /// Installs a streaming output sink.
-    pub fn set_sink(&mut self, sink: Box<dyn Sink>) {
-        self.sink = Some(sink);
     }
 
     /// Starts a root pattern instance at the current tick.
@@ -213,7 +193,7 @@ impl Engine {
     /// Runs until no instances or coroutines remain (or the safety bound hits).
     pub fn run(&mut self) {
         while !(self.instances.is_empty() && self.macros.is_empty()) {
-            if self.tick > self.max_tick {
+            if self.tick > DEFAULT_MAX_TICK {
                 self.overflowed = true;
                 break;
             }
@@ -452,9 +432,6 @@ impl Engine {
             self.tempo.insert(self.tick, *micros);
         }
         let tick = self.tick;
-        if let Some(sink) = &mut self.sink {
-            sink.emit(tick, &event);
-        }
         self.output.push(TimedEvent { tick, event });
     }
 

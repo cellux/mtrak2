@@ -65,9 +65,10 @@ pub enum MacroError {
     /// Too many live coroutines are already running.
     #[error("the live coroutine limit has been reached")]
     TooManyCoroutines,
-    /// The macro ID is reserved or an undefined built-in.
-    #[error("macro id {0:#04X} is reserved or undefined")]
-    ReservedMacro(u8),
+    /// The macro ID is not the setup module, a defined built-in, or a user
+    /// module.
+    #[error("macro id {0:#04X} is undefined")]
+    UndefinedMacro(u8),
 }
 
 /// A project command registered by the setup module.
@@ -210,13 +211,6 @@ impl MacroRuntime {
         })
     }
 
-    /// The embedded compiler's reported Fennel version.
-    pub fn fennel_version(&self) -> String {
-        self.compiler
-            .version()
-            .unwrap_or_else(|_| "unknown".to_string())
-    }
-
     /// Reseeds the global random series.
     ///
     /// Called once per render with the composition's seed, so a render is a
@@ -315,7 +309,7 @@ impl MacroRuntime {
         let setup = id == macro_id::SETUP;
         let defined_builtin = macro_id::is_defined_builtin(id);
         if !setup && !defined_builtin && !macro_id::is_user(id) {
-            return Err(MacroError::ReservedMacro(id));
+            return Err(MacroError::UndefinedMacro(id));
         }
         let has_source = self.inner.borrow().sources.contains_key(&id);
         {
@@ -1064,12 +1058,7 @@ mod tests {
     use mtrak_core::composition::Composition;
 
     fn pattern_with_macro(id: u8, arg1: u8, arg2: u8) -> Composition {
-        let mut composition = Composition::new();
-        let p = composition.pattern_mut(PatternId(0)).unwrap();
-        p.resize_rows(8).unwrap();
-        p.resize_tracks(2).unwrap();
-        p.set_call(0, 0, Some(MacroCall::new(id, arg1, arg2, 0)));
-        composition
+        pattern_with_call(MacroCall::new(id, arg1, arg2, 0))
     }
 
     fn run(composition: Composition, runtime: &MacroRuntime) -> Engine {
