@@ -373,7 +373,7 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
         cursor_row
     };
     let row_off = scroll_offset(view_row, rows, visible_rows);
-    let track_off = scroll_offset(cursor_track, tracks, visible_tracks);
+    let track_off = app.track_view_offset(visible_tracks);
     let selection = app.selection_bounds();
     let brush = app.brush_rect();
     let note_mode = matches!(app.mode(), Mode::Play | Mode::Rec);
@@ -1147,6 +1147,28 @@ mod tests {
         );
         // The status line is still drawn below the menu.
         assert!(rows[23].starts_with(':'));
+    }
+
+    #[test]
+    fn horizontal_scrolling_waits_for_both_viewport_edges() {
+        let mut app = app_with(4, 32);
+        let visible = 8;
+
+        assert_eq!(app.track_view_offset(visible), 0);
+        for _ in 0..7 {
+            app.apply(Action::NextTrack);
+        }
+        assert_eq!(app.track_view_offset(visible), 0);
+        app.apply(Action::NextTrack);
+        assert_eq!(app.track_view_offset(visible), 1);
+
+        // Moving within the viewport does not pull it back toward the cursor.
+        app.apply(Action::PrevTrack);
+        assert_eq!(app.track_view_offset(visible), 1);
+        for _ in 0..7 {
+            app.apply(Action::PrevTrack);
+        }
+        assert_eq!(app.track_view_offset(visible), 0);
     }
 
     #[test]

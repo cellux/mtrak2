@@ -2,6 +2,7 @@
 //! chooser, the command layer, and playback. This is terminal-independent so it
 //! can be fully unit-tested; [`crate::ui`] only draws it and feeds it keys.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -336,6 +337,8 @@ pub struct App {
     row: usize,
     track: usize,
     nibble: usize,
+    /// Horizontal track viewport origin retained between renders.
+    track_view: Cell<usize>,
     brush_width: BrushWidth,
     brush_height: BrushHeight,
     selection: Option<Selection>,
@@ -409,6 +412,7 @@ impl App {
             row: 0,
             track: 0,
             nibble: 0,
+            track_view: Cell::new(0),
             brush_width: BrushWidth::One,
             brush_height: BrushHeight::One,
             selection: None,
@@ -646,6 +650,29 @@ impl App {
 
     fn pattern_geometry(&self) -> (usize, usize) {
         (self.pattern().row_count(), self.pattern().track_count())
+    }
+
+    /// Returns and updates the horizontal track viewport origin while keeping
+    /// the cursor visible. The origin is intentionally retained so moving back
+    /// through a viewport does not make it follow the cursor unnecessarily.
+    pub(crate) fn track_view_offset(&self, visible: usize) -> usize {
+        let (_, tracks) = self.pattern_geometry();
+        if tracks <= visible {
+            self.track_view.set(0);
+            return 0;
+        }
+        let visible = visible.max(1);
+        let max = tracks - visible;
+        let current = self.track_view.get().min(max);
+        let offset = if self.track < current {
+            self.track
+        } else if self.track >= current + visible {
+            (self.track + 1 - visible).min(max)
+        } else {
+            current
+        };
+        self.track_view.set(offset);
+        offset
     }
 
     fn column_of(&self, track: usize, nibble: usize) -> usize {
