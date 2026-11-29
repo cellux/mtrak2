@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use mtrak_core::composition::{Composition, Pattern, PatternId};
-use mtrak_core::event::{ChannelKind, ChannelMessage, Event, MacroCall, MetaEvent};
+use mtrak_core::event::MacroCall;
 use mtrak_core::modules::{default_modules, MODULE_TEMPLATE};
 use mtrak_core::settings::{Scale, ScaleRegistry, Settings};
 use mtrak_core::timing::Bpm;
@@ -21,7 +21,7 @@ pub const KIND_METADATA: u8 = 1;
 /// Sequencer-specific kind byte identifying the rendered fallback marker.
 pub const KIND_FALLBACK: u8 = 2;
 /// Current metadata format version.
-pub const METADATA_VERSION: u8 = 1;
+pub const METADATA_VERSION: u8 = 2;
 /// Largest payload carried by a single metadata chunk.
 pub const MAX_CHUNK_PAYLOAD: usize = 60_000;
 
@@ -37,7 +37,7 @@ pub struct TrackerProject {
     /// The composition itself.
     pub composition: Composition,
     /// Authored Fennel macro modules keyed by ID: module `00` plus user modules
-    /// (`40`–`7F`). Built-in modules (`01`–`3F`) are not stored here.
+    /// (`40`–`FF`). Built-in modules (`01`–`3F`) are not stored here.
     pub modules: BTreeMap<u8, String>,
 }
 
@@ -347,7 +347,7 @@ fn write_pattern(w: &mut Writer, pattern: &Pattern) {
     for row in 0..pattern.row_count() {
         for track in 0..pattern.track_count() {
             let slot = pattern.slot(row, track).expect("in-range slot");
-            write_event(w, &slot.event);
+            write_call(w, slot.event);
             w.u32(slot.offset);
         }
     }
@@ -370,7 +370,7 @@ fn read_pattern(r: &mut Reader<'_>) -> Result<Pattern, MetadataError> {
     pattern.set_name(name);
     for row in 0..rows {
         for track in 0..tracks {
-            let event = read_event(r)?;
+            let event = read_call(r)?;
             let offset = r.u32()?;
             let slot = pattern.slot_mut(row, track).expect("in-range slot");
             slot.event = event;
@@ -380,91 +380,24 @@ fn read_pattern(r: &mut Reader<'_>) -> Result<Pattern, MetadataError> {
     Ok(pattern)
 }
 
-fn write_event(w: &mut Writer, event: &Event) {
-    match event {
-        Event::Empty => w.u8(0),
-        Event::Channel(message) => {
+fn write_call(w: &mut Writer, call: Option<MacroCall>) {
+    match call {
+        None => w.u8(0),
+        Some(call) => {
             w.u8(1);
-            w.u8(message.kind.status_nibble() - 0x8);
-            let mut flags = 0u8;
-            if message.channel.is_some() {
-                flags |= 1;
-            }
-            if message.data1.is_some() {
-                flags |= 2;
-            }
-            if message.data2.is_some() {
-                flags |= 4;
-            }
-            w.u8(flags);
-            if let Some(channel) = message.channel {
-                w.u8(channel);
-            }
-            if let Some(data1) = message.data1 {
-                w.u8(data1);
-            }
-            if let Some(data2) = message.data2 {
-                w.u8(data2);
-            }
-        }
-        Event::SysEx(data) => {
-            w.u8(2);
-            w.blob(data);
-        }
-        Event::Meta(meta) => {
-            w.u8(3);
-            w.u8(meta.type_byte());
-            w.blob(&meta.data_bytes());
-        }
-        Event::Macro(call) => {
-            w.u8(4);
             w.u8(call.id);
             w.u8(call.arg1);
             w.u8(call.arg2);
-        }
-        Event::SmfEscape(data) => {
-            w.u8(5);
-            w.blob(data);
-        }
-        Event::Wire(data) => {
-            w.u8(6);
-            w.blob(data);
+            w.u8(call.arg3);
         }
     }
 }
 
-fn read_event(r: &mut Reader<'_>) -> Result<Event, MetadataError> {
+fn read_call(r: &mut Reader<'_>) -> Result<Option<MacroCall>, MetadataError> {
     match r.u8()? {
-        0 => Ok(Event::Empty),
-        1 => {
-            let kind = ChannelKind::from_status_nibble(r.u8()? + 0x8)
-                .ok_or_else(|| MetadataError::Invalid("channel kind".to_string()))?;
-            let flags = r.u8()?;
-            let channel = if flags & 1 != 0 { Some(r.u8()?) } else { None };
-            let data1 = if flags & 2 != 0 { Some(r.u8()?) } else { None };
-            let data2 = if flags & 4 != 0 { Some(r.u8()?) } else { None };
-            Ok(Event::Channel(ChannelMessage {
-                kind,
-                channel,
-                data1,
-                data2,
-            }))
-        }
-        2 => Ok(Event::SysEx(r.blob()?.to_vec())),
-        3 => {
-            let type_byte = r.u8()?;
-            let data = r.blob()?.to_vec();
-            Ok(Event::Meta(MetaEvent::from_parts(type_byte, data)))
-        }
-        4 => {
-            let id = r.u8()?;
-            let arg1 = r.u8()?;
-            let arg2 = r.u8()?;
-            Ok(Event::Macro(MacroCall::new(id, arg1, arg2)))
-        }
-        5 => Ok(Event::SmfEscape(r.blob()?.to_vec())),
-        6 => Ok(Event::Wire(r.blob()?.to_vec())),
-        other => Err(MetadataError::Invalid(format!("event tag {other}"))),
+        0 => Ok(None),
+        1 => Ok(Some(MacroCall::new(r.u8()?, r.u8()?, r.u8()?, r.u8()?))),
+        other => Err(MetadataError::Invalid(format!("slot tag {other}"))),
     }
 }
 
@@ -562,7 +495,6 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mtrak_core::event::TextKind;
 
     fn sample_project() -> TrackerProject {
         let mut composition = Composition::new();
@@ -570,46 +502,23 @@ mod tests {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(4).unwrap();
             pattern.resize_tracks(2).unwrap();
-            pattern.set_event(
-                0,
-                0,
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    3,
-                    60,
-                    Some(100),
-                )),
-            );
-            pattern.set_event(
-                1,
-                0,
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::ControlChange,
-                    channel: Some(0),
-                    data1: Some(7),
-                    data2: Some(0),
-                }),
-            );
-            pattern.set_event(2, 1, Event::Meta(MetaEvent::Tempo(400_000)));
-            pattern.set_event(
-                3,
-                1,
-                Event::Meta(MetaEvent::text(TextKind::Marker, b"end".to_vec())),
-            );
+            pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0x93, 60, 100)));
+            pattern.set_call(1, 0, Some(MacroCall::new(0x00, 0xB0, 7, 0)));
+            pattern.set_call(2, 1, Some(MacroCall::new(0x02, 0x01, 0x8A, 0)));
+            pattern.set_call(3, 1, Some(MacroCall::new(0x40, 0, 0, 0)));
             pattern.slot_mut(0, 1).unwrap().offset = 3;
-            pattern.slot_mut(2, 1).unwrap().event = Event::SysEx(vec![0x7D, 1, 2]);
+            pattern.slot_mut(2, 1).unwrap().event = Some(MacroCall::new(0x41, 1, 2, 3));
         }
         let extra = composition.create_pattern(5).unwrap();
-        composition.pattern_mut(extra).unwrap().set_event(
-            0,
-            0,
-            Event::Macro(MacroCall::new(0x40, 1, 2)),
-        );
+        composition
+            .pattern_mut(extra)
+            .unwrap()
+            .set_call(0, 0, Some(MacroCall::new(0x40, 1, 2, 3)));
         composition
             .scales_mut()
             .add("weird", Scale::parse_mask("101001010100").unwrap());
         let mut modules = default_modules();
-        modules.insert(0x40, "(fn run [a1 a2 ctx] nil)".to_string());
+        modules.insert(0x40, "(fn run [ctx a b c] nil)".to_string());
         modules.insert(0, "(register-command :x)".to_string());
         TrackerProject {
             composition,

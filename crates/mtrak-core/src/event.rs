@@ -1,6 +1,7 @@
 //! Typed MIDI and tracker event model.
 //!
-//! Every slot in a pattern holds exactly one [`Event`]. Channel-voice messages
+//! The runtime/import/export event model. Pattern slots hold macro calls
+//! (see [`MacroCall`]) rather than [`Event`] values. Channel-voice messages
 //! keep their fields as [`Option<u8>`] so the model can distinguish an omitted
 //! (inherited) field from an explicitly supplied `00` byte — a distinction the
 //! tracker editor relies on and that incomplete events cannot erase.
@@ -434,20 +435,9 @@ impl MetaEvent {
     }
 }
 
-/// The class of an event for editing and display purposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EventClass {
-    /// An empty slot.
-    Empty,
-    /// Editable inline as six hexadecimal character positions.
-    Inline,
-    /// Shown as a marker and edited through the full event editor.
-    Complex,
-}
-
-/// Tracker-specific macro identifier ranges (see decision D-011).
+/// Tracker-specific macro identifier ranges.
 pub mod macro_id {
-    /// The project setup module; not usable as a composition macro.
+    /// The setup/library module plus the implicit raw-MIDI bridge.
     pub const SETUP: u8 = 0x00;
     /// The built-in pattern-trigger macro.
     pub const BUILTIN_TRIGGER: u8 = 0x01;
@@ -460,7 +450,7 @@ pub mod macro_id {
     /// The lowest user macro ID.
     pub const USER_MIN: u8 = 0x40;
     /// The highest user macro ID.
-    pub const USER_MAX: u8 = 0x7F;
+    pub const USER_MAX: u8 = 0xFF;
 
     /// Whether `id` is in the built-in range.
     pub fn is_builtin(id: u8) -> bool {
@@ -472,18 +462,13 @@ pub mod macro_id {
         (USER_MIN..=USER_MAX).contains(&id)
     }
 
-    /// Whether `id` is reserved (the setup module or the `80..=FF` overlap).
-    pub fn is_reserved(id: u8) -> bool {
-        id == SETUP || id >= 0x80
-    }
-
     /// Whether `id` names a built-in that v1 defines.
     pub fn is_defined_builtin(id: u8) -> bool {
         id == BUILTIN_TRIGGER || id == BUILTIN_TEMPO
     }
 }
 
-/// A tracker macro invocation with its two uniform argument bytes.
+/// A tracker macro invocation: one ID and three uniform argument bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MacroCall {
     /// The macro ID (`00`–`FF`; range validity is enforced elsewhere).
@@ -492,22 +477,34 @@ pub struct MacroCall {
     pub arg1: u8,
     /// The second raw argument byte.
     pub arg2: u8,
+    /// The third raw argument byte.
+    pub arg3: u8,
 }
 
 impl MacroCall {
     /// Creates a macro call.
-    pub fn new(id: u8, arg1: u8, arg2: u8) -> Self {
-        MacroCall { id, arg1, arg2 }
+    pub fn new(id: u8, arg1: u8, arg2: u8, arg3: u8) -> Self {
+        MacroCall {
+            id,
+            arg1,
+            arg2,
+            arg3,
+        }
     }
 
-    /// The two raw argument bytes, in order.
-    pub fn args(&self) -> [u8; 2] {
-        [self.arg1, self.arg2]
+    /// Builds a call from its four wire bytes.
+    pub fn from_bytes(bytes: [u8; 4]) -> Self {
+        MacroCall::new(bytes[0], bytes[1], bytes[2], bytes[3])
     }
 
-    /// The three compact bytes as they appear inline.
-    pub fn bytes(&self) -> [u8; 3] {
-        [self.id, self.arg1, self.arg2]
+    /// The three raw argument bytes, in order.
+    pub fn args(&self) -> [u8; 3] {
+        [self.arg1, self.arg2, self.arg3]
+    }
+
+    /// The four compact bytes as they appear inline.
+    pub fn bytes(&self) -> [u8; 4] {
+        [self.id, self.arg1, self.arg2, self.arg3]
     }
 }
 
@@ -525,8 +522,6 @@ pub enum Event {
     Meta(MetaEvent),
     /// A valid Standard MIDI File Escape event (`F7` framing); file-only.
     SmfEscape(Vec<u8>),
-    /// A tracker macro call.
-    Macro(MacroCall),
     /// A validated generic live wire-MIDI byte sequence.
     Wire(Vec<u8>),
 }
@@ -537,17 +532,6 @@ impl Event {
         matches!(self, Event::Empty)
     }
 
-    /// The editing/display class of this event.
-    pub fn class(&self) -> EventClass {
-        match self {
-            Event::Empty => EventClass::Empty,
-            Event::Channel(_) | Event::Macro(_) => EventClass::Inline,
-            Event::SysEx(_) | Event::Meta(_) | Event::SmfEscape(_) | Event::Wire(_) => {
-                EventClass::Complex
-            }
-        }
-    }
-
     /// Whether this event is a complete, emittable MIDI message.
     pub fn is_complete(&self) -> bool {
         match self {
@@ -555,7 +539,6 @@ impl Event {
             Event::Channel(m) => m.is_complete(),
             Event::SysEx(_) | Event::Wire(_) => true,
             Event::Meta(_) | Event::SmfEscape(_) => true,
-            Event::Macro(_) => false,
         }
     }
 
@@ -571,7 +554,6 @@ impl Event {
             Event::Meta(_) | Event::SmfEscape(_) => {
                 Err(EventError::Unsupported("a live MIDI message"))
             }
-            Event::Macro(_) => Err(EventError::Unsupported("a live MIDI message")),
             Event::Empty => Err(EventError::Incomplete),
         }
     }
@@ -594,96 +576,8 @@ impl Event {
                 Ok(out)
             }
             Event::Wire(bytes) => wire_to_smf(bytes),
-            Event::Macro(_) => Err(EventError::Unsupported("a Standard MIDI File event")),
             Event::Empty => Err(EventError::Incomplete),
         }
-    }
-
-    /// Encodes the event in the byte form accepted by `:event`.
-    ///
-    /// Channel, sysex, and generic wire events use live wire-MIDI bytes; meta
-    /// and SMF Escape events use their standard SMF encoding; macros use their
-    /// three inline bytes.
-    pub fn to_event_bytes(&self) -> Result<Vec<u8>, EventError> {
-        match self {
-            Event::Empty => Err(EventError::Incomplete),
-            Event::Channel(m) => m.encode(),
-            Event::SysEx(data) => Ok(frame_sysex(data)),
-            Event::Meta(meta) => Ok(meta.encode()),
-            Event::SmfEscape(data) => {
-                let mut out = vec![0xF7];
-                write_vlq(data.len() as u32, &mut out);
-                out.extend_from_slice(data);
-                Ok(out)
-            }
-            Event::Macro(call) => Ok(call.bytes().to_vec()),
-            Event::Wire(bytes) => Ok(bytes.clone()),
-        }
-    }
-
-    /// Parses a `:event` byte sequence into a typed event.
-    ///
-    /// Exactly three bytes all below `0x80` are a macro call. Other input is
-    /// interpreted as an SMF meta/escape encoding or as live wire-MIDI bytes;
-    /// malformed input is rejected rather than stored.
-    pub fn from_event_bytes(bytes: &[u8]) -> Result<Event, EventError> {
-        if bytes.is_empty() {
-            return Err(EventError::Incomplete);
-        }
-        if bytes.len() == 3 && bytes.iter().all(|b| *b < 0x80) {
-            return Ok(Event::Macro(MacroCall::new(bytes[0], bytes[1], bytes[2])));
-        }
-        if bytes[0] == 0xFF {
-            if let Some(event) = parse_meta_bytes(bytes)? {
-                return Ok(event);
-            }
-        }
-        if bytes[0] == 0xF7 {
-            if let Some(event) = parse_escape_bytes(bytes)? {
-                return Ok(event);
-            }
-        }
-        if bytes[0] == 0xF0 {
-            if bytes.last() != Some(&0xF7) || bytes.len() < 2 {
-                return Err(EventError::InvalidWire(
-                    "sysex must be framed by F0 and F7".to_string(),
-                ));
-            }
-            let payload = &bytes[1..bytes.len() - 1];
-            if payload.iter().any(|b| *b >= 0x80) {
-                return Err(EventError::InvalidWire(
-                    "sysex data byte out of range".to_string(),
-                ));
-            }
-            return Ok(Event::SysEx(payload.to_vec()));
-        }
-        if (0x80..=0xEF).contains(&bytes[0]) {
-            let kind = ChannelKind::from_status_nibble(bytes[0] >> 4)
-                .ok_or(EventError::InvalidStatus(bytes[0]))?;
-            let need = kind.data_len();
-            if bytes.len() != 1 + need {
-                return Err(EventError::InvalidWire(format!(
-                    "{} needs {} data byte(s)",
-                    kind.name(),
-                    need
-                )));
-            }
-            if bytes[1..].iter().any(|b| *b >= 0x80) {
-                return Err(EventError::InvalidWire(
-                    "data byte out of range".to_string(),
-                ));
-            }
-            return Ok(Event::Channel(ChannelMessage::decode(
-                bytes[0],
-                &bytes[1..],
-            )?));
-        }
-        if is_valid_wire(bytes) {
-            return Ok(Event::Wire(bytes.to_vec()));
-        }
-        Err(EventError::InvalidWire(
-            "unrecognized MIDI byte sequence".to_string(),
-        ))
     }
 
     /// Decodes one SMF event body, returning the event and the bytes consumed.
@@ -739,15 +633,6 @@ impl Event {
             other => Err(EventError::InvalidStatus(other)),
         }
     }
-
-    /// Renders the event as inline hexadecimal, or `None` for complex events.
-    pub fn inline_hex(&self) -> Option<String> {
-        match self {
-            Event::Channel(m) => Some(m.inline_hex()),
-            Event::Macro(m) => Some(format!("{:02X}{:02X}{:02X}", m.id, m.arg1, m.arg2)),
-            _ => None,
-        }
-    }
 }
 
 /// Frames a sysex payload with the wire `F0`/`F7` markers.
@@ -784,54 +669,6 @@ fn wire_to_smf(bytes: &[u8]) -> Result<Vec<u8>, EventError> {
         }
         _ => Err(EventError::Unsupported("a Standard MIDI File event")),
     }
-}
-
-/// Whether `bytes` is exactly one valid live wire system message.
-fn is_valid_wire(bytes: &[u8]) -> bool {
-    match bytes {
-        [0xF1, d] | [0xF3, d] => *d < 0x80,
-        [0xF2, a, b] => *a < 0x80 && *b < 0x80,
-        [0xF6] | [0xF7] | [0xF8] | [0xFA] | [0xFB] | [0xFC] | [0xFE] | [0xFF] => true,
-        _ => false,
-    }
-}
-
-/// Parses an exact SMF meta-event encoding (`FF type vlq data`).
-fn parse_meta_bytes(bytes: &[u8]) -> Result<Option<Event>, EventError> {
-    if bytes.len() < 2 {
-        return Ok(None);
-    }
-    let type_byte = bytes[1];
-    let (len, used) = match read_vlq(&bytes[2..]) {
-        Ok(value) => value,
-        Err(_) => return Ok(None),
-    };
-    let start = 2 + used;
-    let end = start + len as usize;
-    if end != bytes.len() {
-        return Ok(None);
-    }
-    Ok(Some(Event::Meta(MetaEvent::from_parts(
-        type_byte,
-        bytes[start..end].to_vec(),
-    ))))
-}
-
-/// Parses an exact SMF Escape encoding (`F7 vlq data`).
-fn parse_escape_bytes(bytes: &[u8]) -> Result<Option<Event>, EventError> {
-    if bytes.len() < 2 {
-        return Ok(None);
-    }
-    let (len, used) = match read_vlq(&bytes[1..]) {
-        Ok(value) => value,
-        Err(_) => return Ok(None),
-    };
-    let start = 1 + used;
-    let end = start + len as usize;
-    if end != bytes.len() {
-        return Ok(None);
-    }
-    Ok(Some(Event::SmfEscape(bytes[start..end].to_vec())))
 }
 
 #[cfg(test)]
@@ -962,25 +799,25 @@ mod tests {
     }
 
     #[test]
-    fn macro_calls_expose_exactly_two_arguments() {
-        let call = MacroCall::new(macro_id::BUILTIN_TRIGGER, 0x05, 0x00);
-        assert_eq!(call.args(), [0x05, 0x00]);
-        assert_eq!(call.bytes(), [0x01, 0x05, 0x00]);
-        assert_eq!(Event::Macro(call).inline_hex().as_deref(), Some("010500"));
+    fn macro_calls_expose_exactly_three_arguments() {
+        let call = MacroCall::new(macro_id::BUILTIN_TRIGGER, 0x05, 0x00, 0x7F);
+        assert_eq!(call.args(), [0x05, 0x00, 0x7F]);
+        assert_eq!(call.bytes(), [0x01, 0x05, 0x00, 0x7F]);
+        assert_eq!(MacroCall::from_bytes(call.bytes()), call);
     }
 
     #[test]
     fn macro_id_ranges_match_the_spec() {
-        assert!(macro_id::is_reserved(macro_id::SETUP));
         assert!(macro_id::is_builtin(0x01));
         assert!(macro_id::is_defined_builtin(0x01));
         assert!(macro_id::is_defined_builtin(0x02));
         assert!(!macro_id::is_defined_builtin(0x03));
         assert!(macro_id::is_user(0x40));
         assert!(macro_id::is_user(0x7F));
-        assert!(!macro_id::is_user(0x80));
-        assert!(macro_id::is_reserved(0x80));
-        assert!(macro_id::is_reserved(0xFF));
+        assert!(macro_id::is_user(0x80));
+        assert!(macro_id::is_user(0xFF));
+        assert!(!macro_id::is_user(macro_id::SETUP));
+        assert!(!macro_id::is_builtin(macro_id::SETUP));
     }
 
     #[test]
@@ -999,25 +836,6 @@ mod tests {
     }
 
     #[test]
-    fn event_classification() {
-        assert_eq!(Event::Empty.class(), EventClass::Empty);
-        assert_eq!(
-            Event::Channel(ChannelMessage::new(ChannelKind::NoteOn)).class(),
-            EventClass::Inline
-        );
-        assert_eq!(
-            Event::Macro(MacroCall::new(1, 0, 0)).class(),
-            EventClass::Inline
-        );
-        assert_eq!(
-            Event::Meta(MetaEvent::EndOfTrack).class(),
-            EventClass::Complex
-        );
-        assert_eq!(Event::SysEx(vec![1]).class(), EventClass::Complex);
-        assert_eq!(Event::Wire(vec![0xAB]).class(), EventClass::Complex);
-    }
-
-    #[test]
     fn decode_rejects_bad_status_and_truncation() {
         assert_eq!(
             Event::from_smf_bytes(&[0x7F]),
@@ -1028,64 +846,6 @@ mod tests {
             Err(EventError::UnexpectedEof)
         );
         assert_eq!(Event::from_smf_bytes(&[]), Err(EventError::UnexpectedEof));
-    }
-
-    #[test]
-    fn event_bytes_parse_and_round_trip_every_form() {
-        let cases = vec![
-            Event::Channel(ChannelMessage::with_data(
-                ChannelKind::NoteOn,
-                3,
-                60,
-                Some(100),
-            )),
-            Event::Channel(ChannelMessage::with_data(
-                ChannelKind::ProgramChange,
-                0,
-                12,
-                None,
-            )),
-            Event::SysEx(vec![0x7D, 0x01, 0x02]),
-            Event::Meta(MetaEvent::Tempo(400_000)),
-            Event::Meta(MetaEvent::text(TextKind::Marker, b"hi".to_vec())),
-            Event::SmfEscape(vec![0x01, 0x02, 0x03]),
-            Event::Macro(MacroCall::new(0x41, 5, 6)),
-            Event::Wire(vec![0xF8]),
-            Event::Wire(vec![0xF2, 0x01, 0x02]),
-        ];
-        for event in cases {
-            let bytes = event.to_event_bytes().expect("encodable");
-            let parsed = Event::from_event_bytes(&bytes)
-                .unwrap_or_else(|e| panic!("failed to parse {bytes:02X?} from {event:?}: {e}"));
-            assert_eq!(parsed, event, "round-trip for {event:?}");
-        }
-    }
-
-    #[test]
-    fn exactly_three_low_bytes_become_a_macro() {
-        assert_eq!(
-            Event::from_event_bytes(&[0x01, 0x05, 0x00]).unwrap(),
-            Event::Macro(MacroCall::new(1, 5, 0))
-        );
-        // A channel message with the same first nibble is not a macro.
-        assert!(matches!(
-            Event::from_event_bytes(&[0x90, 0x40, 0x7F]),
-            Ok(Event::Channel(_))
-        ));
-    }
-
-    #[test]
-    fn malformed_event_bytes_are_rejected() {
-        // Odd/incomplete channel message.
-        assert!(Event::from_event_bytes(&[0x90, 0x40]).is_err());
-        // Data byte out of range.
-        assert!(Event::from_event_bytes(&[0x90, 0x40, 0xFF]).is_err());
-        // Unframed sysex.
-        assert!(Event::from_event_bytes(&[0xF0, 0x01, 0x02]).is_err());
-        // Undefined system message.
-        assert!(Event::from_event_bytes(&[0xF4]).is_err());
-        // Empty.
-        assert!(Event::from_event_bytes(&[]).is_err());
     }
 
     #[test]

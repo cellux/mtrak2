@@ -7,7 +7,7 @@
 
 use mtrak_core::composition::Pattern;
 
-use crate::edit::{event_nibbles, CellEdit, EVENT_NIBBLES, OFFSET_NIBBLES};
+use crate::edit::{call_nibbles, CellEdit, EVENT_NIBBLES, OFFSET_NIBBLES};
 
 /// A rectangular block of nibbles copied out of a pattern.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -124,7 +124,7 @@ fn read_nibble(
 ) -> Option<u8> {
     let slot = pattern.slot(row, track)?;
     if nibble < EVENT_NIBBLES {
-        return event_nibbles(&slot.event)[nibble];
+        return call_nibbles(slot.event)[nibble];
     }
     if nibbles_per_cell > EVENT_NIBBLES {
         let offset_index = nibble - EVENT_NIBBLES;
@@ -135,7 +135,7 @@ fn read_nibble(
 }
 
 /// Loads a fresh edit buffer for the destination cell, reusing the slot content
-/// when it holds an inline event.
+/// when it holds a macro call.
 pub fn destination_edit(
     pattern: &Pattern,
     row: usize,
@@ -152,38 +152,33 @@ pub fn destination_edit(
 mod tests {
     use super::*;
     use mtrak_core::composition::{Pattern, PatternId};
-    use mtrak_core::event::{ChannelKind, ChannelMessage, Event};
+    use mtrak_core::event::MacroCall;
 
-    fn note() -> Event {
-        Event::Channel(ChannelMessage::with_data(
-            ChannelKind::NoteOn,
-            0,
-            60,
-            Some(100),
-        ))
+    fn note() -> MacroCall {
+        MacroCall::new(0x00, 0x90, 60, 100)
     }
 
     #[test]
     fn mapped_columns_preserve_the_exact_origin() {
         let mut pattern = Pattern::new(PatternId(0), 4, 4, 2);
-        pattern.set_event(0, 0, note());
-        let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 5, false);
-        let mapped = clip.mapped_columns(3, 6, false);
-        assert_eq!(mapped[0], (0, 3, 0x9));
-        assert_eq!(mapped[1], (0, 4, 0x0));
-        assert_eq!(mapped[5], (0, 8, 0x4), "columns advance linearly");
+        pattern.set_call(0, 0, Some(note()));
+        let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 7, false);
+        let mapped = clip.mapped_columns(3, 8, false);
+        assert_eq!(mapped[0], (0, 3, 0x0));
+        assert_eq!(mapped[2], (0, 5, 0x9));
+        assert_eq!(mapped[7], (0, 10, 0x4), "columns advance linearly");
     }
 
     #[test]
     fn mapped_columns_skip_offsets_when_the_destination_hides_them() {
         let mut pattern = Pattern::new(PatternId(0), 4, 4, 1);
-        pattern.set_event(0, 0, note());
+        pattern.set_call(0, 0, Some(note()));
         pattern.slot_mut(0, 0).unwrap().offset = 3;
         let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 9, true);
-        let mapped = clip.mapped_columns(0, 6, false);
+        let mapped = clip.mapped_columns(0, 8, false);
         assert_eq!(
             mapped.iter().map(|(_, col, _)| *col).collect::<Vec<_>>(),
-            vec![0, 1, 2, 3, 4, 5],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
             "offset nibbles are clipped, not spilled"
         );
     }
@@ -191,16 +186,16 @@ mod tests {
     #[test]
     fn mapped_columns_remap_cells_when_offsets_become_visible() {
         let mut pattern = Pattern::new(PatternId(0), 4, 4, 1);
-        pattern.set_event(0, 0, note());
-        let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 5, false);
+        pattern.set_call(0, 0, Some(note()));
+        let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 7, false);
         // One event cell copied without offsets.
-        let mapped = clip.mapped_columns(0, 10, true);
-        assert_eq!(mapped.len(), 6);
-        assert_eq!(mapped[0], (0, 0, 0x9));
+        let mapped = clip.mapped_columns(0, 12, true);
+        assert_eq!(mapped.len(), 8);
+        assert_eq!(mapped[2], (0, 2, 0x9));
         assert_eq!(
-            mapped[5],
-            (0, 5, 0x4),
-            "event bytes stay in event columns and do not reach column 6"
+            mapped[7],
+            (0, 7, 0x4),
+            "event bytes stay in event columns and do not reach column 8"
         );
     }
 }

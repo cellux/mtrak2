@@ -5,7 +5,7 @@
 //! accept is committed as bytes next to the test that reads it.
 
 use mtrak_core::composition::{Composition, PatternId};
-use mtrak_core::event::{macro_id, ChannelKind, ChannelMessage, Event, MacroCall, MetaEvent};
+use mtrak_core::event::{macro_id, ChannelKind, Event, MacroCall};
 use mtrak_core::timing::Bpm;
 use mtrak_engine::runtime::{MacroLimits, MacroRuntime, RuntimeMacroFactory};
 use mtrak_engine::scheduler::TimedEvent;
@@ -23,13 +23,8 @@ fn project_with(rows: usize, tracks: usize) -> TrackerProject {
     TrackerProject::new(composition)
 }
 
-fn note(key: u8) -> Event {
-    Event::Channel(ChannelMessage::with_data(
-        ChannelKind::NoteOn,
-        0,
-        key,
-        Some(100),
-    ))
+fn note(key: u8) -> MacroCall {
+    MacroCall::new(0x00, 0x90, key, 100)
 }
 
 fn notes(events: &[TimedEvent]) -> Vec<(u64, u8)> {
@@ -91,16 +86,21 @@ fn nested_patterns_render_deterministically_with_one_clock() {
     {
         let pattern = composition.pattern_mut(child).unwrap();
         pattern.resize_rows(2).unwrap();
-        pattern.set_event(0, 0, note(72));
-        pattern.set_event(1, 0, note(74));
+        pattern.set_call(0, 0, Some(note(72)));
+        pattern.set_call(1, 0, Some(note(74)));
     }
     {
         let parent = composition.pattern_mut(PatternId(0)).unwrap();
         parent.resize_rows(2).unwrap();
-        parent.set_event(
+        parent.set_call(
             0,
             0,
-            Event::Macro(MacroCall::new(macro_id::BUILTIN_TRIGGER, child.value(), 0)),
+            Some(MacroCall::new(
+                macro_id::BUILTIN_TRIGGER,
+                child.value(),
+                0,
+                0,
+            )),
         );
     }
     let first = smf::render_events(&composition, None);
@@ -120,26 +120,36 @@ fn track_local_replacement_stops_the_replaced_child() {
         let pattern = composition.pattern_mut(long).unwrap();
         pattern.resize_rows(4).unwrap();
         for (i, key) in [60u8, 61, 62, 63].iter().enumerate() {
-            pattern.set_event(i, 0, note(*key));
+            pattern.set_call(i, 0, Some(note(*key)));
         }
     }
     {
         let pattern = composition.pattern_mut(short).unwrap();
         pattern.resize_rows(1).unwrap();
-        pattern.set_event(0, 0, note(70));
+        pattern.set_call(0, 0, Some(note(70)));
     }
     {
         let parent = composition.pattern_mut(PatternId(0)).unwrap();
         parent.resize_rows(3).unwrap();
-        parent.set_event(
+        parent.set_call(
             0,
             0,
-            Event::Macro(MacroCall::new(macro_id::BUILTIN_TRIGGER, long.value(), 0)),
+            Some(MacroCall::new(
+                macro_id::BUILTIN_TRIGGER,
+                long.value(),
+                0,
+                0,
+            )),
         );
-        parent.set_event(
+        parent.set_call(
             2,
             0,
-            Event::Macro(MacroCall::new(macro_id::BUILTIN_TRIGGER, short.value(), 0)),
+            Some(MacroCall::new(
+                macro_id::BUILTIN_TRIGGER,
+                short.value(),
+                0,
+                0,
+            )),
         );
     }
     let keys: Vec<u8> = notes(&smf::render_events(&composition, None))
@@ -157,12 +167,12 @@ fn project_round_trip_keeps_metadata_without_duplicating_the_fallback() {
     let mut project = project_with(8, 2);
     {
         let pattern = project.composition.pattern_mut(PatternId(0)).unwrap();
-        pattern.set_event(0, 0, note(60));
-        pattern.set_event(0, 1, Event::Meta(MetaEvent::Tempo(400_000)));
+        pattern.set_call(0, 0, Some(note(60)));
+        pattern.set_call(0, 1, Some(MacroCall::new(0x02, 0x06, 0x1A, 0)));
     }
     project
         .modules
-        .insert(0x41, "(fn run [a1 a2 ctx] nil)".to_string());
+        .insert(0x41, "(fn run [ctx arg1 arg2 arg3] nil)".to_string());
     project
         .modules
         .insert(0, "(register-command :x)".to_string());
@@ -184,14 +194,14 @@ fn project_round_trip_keeps_metadata_without_duplicating_the_fallback() {
     let restored = loaded.project.composition.pattern(PatternId(0)).unwrap();
     assert_eq!(original.row_count(), restored.row_count());
     assert_eq!(original.track_count(), restored.track_count());
-    assert_eq!(restored.slot(0, 0).unwrap().event, note(60));
+    assert_eq!(restored.slot(0, 0).unwrap().event, Some(note(60)));
     assert_eq!(
         restored.slot(0, 1).unwrap().event,
-        Event::Meta(MetaEvent::Tempo(400_000))
+        Some(MacroCall::new(0x02, 0x06, 0x1A, 0))
     );
     assert_eq!(
         loaded.project.modules.get(&0x41).map(String::as_str),
-        Some("(fn run [a1 a2 ctx] nil)")
+        Some("(fn run [ctx arg1 arg2 arg3] nil)")
     );
     assert_eq!(
         loaded.project.modules.get(&0).map(String::as_str),
@@ -203,7 +213,10 @@ fn project_round_trip_keeps_metadata_without_duplicating_the_fallback() {
 fn standard_export_renders_macros_and_needs_no_metadata() {
     let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
     runtime
-        .load_module(0x41, r#"(fn run [a1 a2 ctx] (emit 0x90 a1 100))"#)
+        .load_module(
+            0x41,
+            r#"(fn run [ctx arg1 arg2 arg3] (emit 0x90 arg1 100))"#,
+        )
         .unwrap();
 
     let mut project = project_with(4, 1);
@@ -211,7 +224,7 @@ fn standard_export_renders_macros_and_needs_no_metadata() {
         .composition
         .pattern_mut(PatternId(0))
         .unwrap()
-        .set_event(0, 0, Event::Macro(MacroCall::new(0x41, 77, 0)));
+        .set_call(0, 0, Some(MacroCall::new(0x41, 77, 0, 0)));
 
     let factory = Box::new(RuntimeMacroFactory::new(runtime.clone()));
     let bytes = smf::export_standard(&project.composition, Some(factory)).unwrap();
@@ -235,10 +248,10 @@ fn export_import_export_preserves_playback() {
     let mut project = project_with(8, 2);
     {
         let pattern = project.composition.pattern_mut(PatternId(0)).unwrap();
-        pattern.set_event(0, 0, note(60));
-        pattern.set_event(1, 0, note(62));
+        pattern.set_call(0, 0, Some(note(60)));
+        pattern.set_call(1, 0, Some(note(62)));
         pattern.slot_mut(1, 0).unwrap().offset = 3;
-        pattern.set_event(2, 1, Event::Meta(MetaEvent::Tempo(500_000)));
+        pattern.set_call(2, 1, Some(MacroCall::new(0x02, 0x07, 0xA1, 0)));
     }
     let exported = smf::export_standard(&project.composition, None).unwrap();
     let reimported = smf::load(&exported).unwrap();
@@ -264,7 +277,7 @@ fn sandbox_has_no_host_access_and_runaways_are_bounded() {
         .load_module(
             0x41,
             r#"
-            (fn run [a1 a2 ctx]
+            (fn run [ctx arg1 arg2 arg3]
               (if (or (. _ENV :os) (. _ENV :io) (. _ENV :debug) (. _ENV :package))
                   (emit 0x90 1 1)
                   (emit 0x90 60 1)))
@@ -277,7 +290,7 @@ fn sandbox_has_no_host_access_and_runaways_are_bounded() {
         .composition
         .pattern_mut(PatternId(0))
         .unwrap()
-        .set_event(0, 0, Event::Macro(MacroCall::new(0x41, 0, 0)));
+        .set_call(0, 0, Some(MacroCall::new(0x41, 0, 0, 0)));
     let factory = Box::new(RuntimeMacroFactory::new(sandboxed.clone()));
     assert_eq!(
         notes(&smf::render_events(&project.composition, Some(factory))),
@@ -291,14 +304,14 @@ fn sandbox_has_no_host_access_and_runaways_are_bounded() {
     })
     .unwrap();
     limited
-        .load_module(0x42, "(fn run [a1 a2 ctx] (while true nil))")
+        .load_module(0x42, "(fn run [ctx arg1 arg2 arg3] (while true nil))")
         .unwrap();
     let mut runaway = project_with(2, 1);
     runaway
         .composition
         .pattern_mut(PatternId(0))
         .unwrap()
-        .set_event(0, 0, Event::Macro(MacroCall::new(0x42, 0, 0)));
+        .set_call(0, 0, Some(MacroCall::new(0x42, 0, 0, 0)));
     let factory = Box::new(RuntimeMacroFactory::new(limited));
     let events = smf::render_events(&runaway.composition, Some(factory));
     assert!(notes(&events).is_empty());
@@ -322,7 +335,7 @@ fn tui_session_edits_notes_and_commands_and_reloads() {
     // REC: note entry and step recording in the default chromatic scale.
     app.handle_key(Key::ctrl(Code::Char('r')));
     app.handle_key(Key::ch('z'));
-    assert_eq!(app.cell_display(0, 0).trim_end(), "903C64");
+    assert_eq!(app.cell_display(0, 0).trim_end(), "00903C64");
 
     // Pattern management through the command layer.
     app.handle_key(Key::ch(':'));
@@ -351,13 +364,7 @@ fn tui_session_edits_notes_and_commands_and_reloads() {
             .slot(0, 0)
             .unwrap()
             .event,
-        {
-            let mut event = note(60);
-            if let Event::Channel(message) = &mut event {
-                message.data2 = Some(100);
-            }
-            event
-        }
+        Some(note(60))
     );
     let _ = std::fs::remove_file(&path);
 }

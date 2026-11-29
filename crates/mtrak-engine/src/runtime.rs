@@ -56,7 +56,7 @@ pub enum MacroError {
         /// The Fennel diagnostic, including the synthetic source name and line.
         message: String,
     },
-    /// The macro ID is not a user module ID (`40`–`7F`).
+    /// The macro ID is not a user module ID (`40`–`FF`).
     #[error("macro id {0:#04X} is not a user macro id")]
     NotUserMacro(u8),
     /// No module was loaded for the macro ID.
@@ -118,6 +118,7 @@ enum ResumeOutcome {
 struct Inner {
     sources: HashMap<u8, String>,
     modules: HashMap<u8, Function>,
+    displays: HashMap<u8, Function>,
     cache: HashMap<u8, Value>,
     loading: HashSet<u8>,
     shared: Rc<RefCell<RuntimeState>>,
@@ -126,6 +127,45 @@ struct Inner {
     fuel: Rc<Cell<u64>>,
     limits: MacroLimits,
     live: usize,
+    /// Cached display results, keyed by call and exposed context values.
+    display_cache: HashMap<DisplayKey, DisplayResult>,
+}
+
+/// A cache key for one `display` invocation.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DisplayKey {
+    id: u8,
+    args: [u8; 3],
+    track: usize,
+    tick: Ticks,
+    seed: u64,
+    root: u8,
+    scale: u16,
+    modal_degree: u8,
+}
+
+/// The read-only context handed to a `display` function.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DisplayCtx {
+    /// The track whose slot is being displayed.
+    pub track: usize,
+    /// The slot's absolute tick.
+    pub tick: Ticks,
+    /// The composition's random seed.
+    pub seed: u64,
+    /// The effective settings visible to the module.
+    pub settings: Settings,
+}
+
+/// The result of asking a module to display a macro call.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DisplayResult {
+    /// The module returned this string for the six-cell argument field.
+    Text(String),
+    /// The module defines no `display`; the grid falls back to raw bytes.
+    NoDisplay,
+    /// `display` errored or returned a non-string.
+    Error,
 }
 
 /// The shared Fennel compiler and Lua execution runtime used to create macro
@@ -152,6 +192,7 @@ impl MacroRuntime {
         let inner = Inner {
             sources,
             modules: HashMap::new(),
+            displays: HashMap::new(),
             cache: HashMap::new(),
             loading: HashSet::new(),
             shared: Rc::new(RefCell::new(RuntimeState::default())),
@@ -160,6 +201,7 @@ impl MacroRuntime {
             fuel: Rc::new(Cell::new(0)),
             limits,
             live: 0,
+            display_cache: HashMap::new(),
         };
         Ok(MacroRuntime {
             lua,
@@ -190,9 +232,11 @@ impl MacroRuntime {
         inner.sources.insert(id, source.to_string());
         inner.cache.remove(&id);
         inner.modules.remove(&id);
+        inner.displays.remove(&id);
+        inner.display_cache.clear();
     }
 
-    /// Loads a user macro module (`40`–`7F`) defining `run(arg1, arg2, ctx)`.
+    /// Loads a user macro module (`40`–`FF`) defining `run(ctx, arg1, arg2, arg3)`.
     ///
     /// The module is evaluated immediately so syntax errors surface at load.
     pub fn load_module(&self, id: u8, source: &str) -> Result<(), MacroError> {
@@ -226,6 +270,8 @@ impl MacroRuntime {
             let mut inner = self.inner.borrow_mut();
             inner.cache.clear();
             inner.modules.clear();
+            inner.displays.clear();
+            inner.display_cache.clear();
             inner.loading.clear();
             inner.commands.borrow_mut().clear();
             inner.handlers.borrow_mut().clear();
@@ -263,33 +309,40 @@ impl MacroRuntime {
         self.inner.borrow().sources.contains_key(&id)
     }
 
-    /// Creates a macro coroutine for a built-in or user macro call.
-    pub fn create_macro(&self, call: MacroCall) -> Result<LuaMacro, MacroError> {
+    /// Creates a macro coroutine for a built-in, setup/bridge, or user call.
+    pub fn create_macro(&self, call: MacroCall) -> Result<Box<dyn Macro>, MacroError> {
         let id = call.id;
+        let setup = id == macro_id::SETUP;
         let defined_builtin = macro_id::is_defined_builtin(id);
-        if !defined_builtin && !macro_id::is_user(id) {
+        if !setup && !defined_builtin && !macro_id::is_user(id) {
             return Err(MacroError::ReservedMacro(id));
         }
+        let has_source = self.inner.borrow().sources.contains_key(&id);
         {
             let inner = self.inner.borrow();
             if inner.live >= inner.limits.max_live_coroutines {
                 return Err(MacroError::TooManyCoroutines);
             }
-            if !inner.sources.contains_key(&id) {
+            if !has_source && !setup {
                 return Err(MacroError::UnknownModule(id));
             }
         }
-        ensure_module(&self.lua, &self.inner, &self.compiler, id, false)?;
-        let run = self
-            .inner
-            .borrow()
-            .modules
-            .get(&id)
-            .cloned()
-            .ok_or(MacroError::UnknownModule(id))?;
+        if has_source {
+            ensure_module(&self.lua, &self.inner, &self.compiler, id, false)?;
+        }
+        let run = self.inner.borrow().modules.get(&id).cloned();
+        let Some(run) = run else {
+            if setup {
+                // Module `00` did not author a `run`: use the implicit bridge.
+                return Ok(Box::new(BridgeMacro::new(call)));
+            }
+            return Err(MacroError::UnknownModule(id));
+        };
         let body: Function = self
             .lua
-            .load("local run = ...; return function(a1, a2, ctx) return run(a1, a2, ctx) end")
+            .load(
+                "local run = ...; return function(ctx, a1, a2, a3) return run(ctx, a1, a2, a3) end",
+            )
             .call(run)?;
         let thread = self.lua.create_thread(body)?;
         if self.inner.borrow().limits.instructions_per_tick > 0 {
@@ -307,15 +360,100 @@ impl MacroRuntime {
             });
         }
         self.inner.borrow_mut().live += 1;
-        Ok(LuaMacro {
+        Ok(Box::new(LuaMacro {
             lua: self.lua.clone(),
             inner: self.inner.clone(),
             thread,
             arg1: call.arg1,
             arg2: call.arg2,
+            arg3: call.arg3,
             started: false,
             done: false,
-        })
+        }))
+    }
+
+    /// Returns the display text for `call`, invoking the module's `display`
+    /// when needed and caching the result by call and exposed context.
+    ///
+    /// Display runs in the module's normal environment as a documented
+    /// best-effort fallback: any actions it collects are discarded and the
+    /// purity contract is enforced by the caller. Module `00` falls back to the
+    /// implicit MIDI display when it defines no `display`.
+    pub fn display(&self, call: MacroCall, ctx: DisplayCtx) -> DisplayResult {
+        let key = DisplayKey {
+            id: call.id,
+            args: call.args(),
+            track: ctx.track,
+            tick: ctx.tick,
+            seed: ctx.seed,
+            root: ctx.settings.root,
+            scale: ctx.settings.scale.mask(),
+            modal_degree: ctx.settings.modal_degree,
+        };
+        if let Some(cached) = self.inner.borrow().display_cache.get(&key).cloned() {
+            return cached;
+        }
+        let result = self.display_uncached(call, ctx);
+        self.inner
+            .borrow_mut()
+            .display_cache
+            .insert(key, result.clone());
+        result
+    }
+
+    fn display_uncached(&self, call: MacroCall, ctx: DisplayCtx) -> DisplayResult {
+        let id = call.id;
+        let setup = id == macro_id::SETUP;
+        if !setup && !macro_id::is_user(id) && !macro_id::is_defined_builtin(id) {
+            return DisplayResult::Error;
+        }
+        let has_source = self.inner.borrow().sources.contains_key(&id);
+        if has_source {
+            let allow_register = setup;
+            if ensure_module(&self.lua, &self.inner, &self.compiler, id, allow_register).is_err() {
+                return DisplayResult::Error;
+            }
+        }
+        let display = self.inner.borrow().displays.get(&id).cloned();
+        match display {
+            Some(function) => self.invoke_display(&function, call, ctx),
+            None if setup => DisplayResult::Text(midi_display(call.args())),
+            None => DisplayResult::NoDisplay,
+        }
+    }
+
+    fn invoke_display(
+        &self,
+        function: &Function,
+        call: MacroCall,
+        ctx: DisplayCtx,
+    ) -> DisplayResult {
+        let shared = self.inner.borrow().shared.clone();
+        {
+            let mut state = shared.borrow_mut();
+            state.actions.clear();
+            state.settings = Some(ctx.settings);
+            state.track = ctx.track;
+            state.tick = ctx.tick;
+        }
+        let context = match context_table(&self.lua, ctx.settings, ctx.track, ctx.tick, ctx.seed) {
+            Ok(context) => context,
+            Err(_) => return DisplayResult::Error,
+        };
+        let result: mlua::Result<Value> = function.call((
+            context,
+            i64::from(call.arg1),
+            i64::from(call.arg2),
+            i64::from(call.arg3),
+        ));
+        shared.borrow_mut().actions.clear();
+        match result {
+            Ok(Value::String(text)) => match text.to_str() {
+                Ok(text) => DisplayResult::Text(text.to_string()),
+                Err(_) => DisplayResult::Error,
+            },
+            _ => DisplayResult::Error,
+        }
     }
 }
 
@@ -370,10 +508,18 @@ fn ensure_module(
             Value::Nil => env.get::<Function>("run").ok(),
             _ => None,
         };
+        let display = match &value {
+            Value::Table(table) => table.get::<Function>("display").ok(),
+            Value::Nil => env.get::<Function>("display").ok(),
+            _ => None,
+        };
         {
             let mut state = inner.borrow_mut();
             if let Some(run) = run {
                 state.modules.insert(id, run);
+            }
+            if let Some(display) = display {
+                state.displays.insert(id, display);
             }
             state.cache.insert(id, value.clone());
         }
@@ -435,10 +581,11 @@ fn install_api(
             let status = it.next().and_then(|v| v.as_integer()).unwrap_or(0) as u8;
             let data1 = it.next().and_then(|v| v.as_integer()).map(|v| v as u8);
             let data2 = it.next().and_then(|v| v.as_integer()).map(|v| v as u8);
-            shared_emit
-                .borrow_mut()
-                .actions
-                .push(MacroAction::Emit(channel_event(status, data1, data2)));
+            let mut state = shared_emit.borrow_mut();
+            match wire_event(status, data1, data2) {
+                Ok(event) => state.actions.push(MacroAction::Emit(event)),
+                Err(message) => state.actions.push(MacroAction::Diagnostic(message)),
+            }
             Ok(())
         })?,
     )?;
@@ -467,6 +614,32 @@ fn install_api(
                 .push(MacroAction::Emit(Event::Meta(MetaEvent::from_parts(
                     kind, data,
                 ))));
+            Ok(())
+        })?,
+    )?;
+
+    let shared_escape = shared.clone();
+    bind(
+        env,
+        "emit-escape",
+        lua.create_function(move |_, data: Vec<u8>| {
+            shared_escape
+                .borrow_mut()
+                .actions
+                .push(MacroAction::Emit(Event::SmfEscape(data)));
+            Ok(())
+        })?,
+    )?;
+
+    let shared_wire = shared.clone();
+    bind(
+        env,
+        "emit-wire",
+        lua.create_function(move |_, data: Vec<u8>| {
+            shared_wire
+                .borrow_mut()
+                .actions
+                .push(MacroAction::Emit(Event::Wire(data)));
             Ok(())
         })?,
     )?;
@@ -601,6 +774,7 @@ pub struct LuaMacro {
     thread: Thread,
     arg1: u8,
     arg2: u8,
+    arg3: u8,
     started: bool,
     done: bool,
 }
@@ -665,8 +839,12 @@ impl LuaMacro {
         } else {
             let context =
                 context_table(&self.lua, ctx.settings(), ctx.track, ctx.tick, ctx.seed())?;
-            self.thread
-                .resume::<MultiValue>((i64::from(self.arg1), i64::from(self.arg2), context))
+            self.thread.resume::<MultiValue>((
+                context,
+                i64::from(self.arg1),
+                i64::from(self.arg2),
+                i64::from(self.arg3),
+            ))
         };
         let actions = std::mem::take(&mut shared.borrow_mut().actions);
         let finish = |inner: &Rc<RefCell<Inner>>| {
@@ -715,10 +893,7 @@ impl MacroFactory for RuntimeMacroFactory {
     }
 
     fn create(&mut self, call: MacroCall) -> Option<Box<dyn Macro>> {
-        self.runtime
-            .create_macro(call)
-            .ok()
-            .map(|m| Box::new(m) as Box<dyn Macro>)
+        self.runtime.create_macro(call).ok()
     }
 }
 
@@ -765,24 +940,93 @@ fn yield_ticks(values: &MultiValue, tpb: u32) -> Ticks {
     }
 }
 
-fn channel_event(status: u8, data1: Option<u8>, data2: Option<u8>) -> Event {
-    match ChannelKind::from_status_nibble(status >> 4) {
-        Some(kind) => Event::Channel(ChannelMessage {
-            kind,
-            channel: Some(status & 0x0F),
-            data1,
-            data2,
-        }),
-        None => {
-            let mut bytes = vec![status];
-            if let Some(d) = data1 {
-                bytes.push(d);
-            }
-            if let Some(d) = data2 {
-                bytes.push(d);
-            }
-            Event::Wire(bytes)
+/// The complete wire length of `status`, if the byte starts a known form.
+fn wire_len(status: u8) -> Option<usize> {
+    match status {
+        0x80..=0xEF => Some(1 + ChannelKind::from_status_nibble(status >> 4)?.data_len()),
+        0xF0 => Some(3), // `F0 payload F7`
+        0xF1 => Some(2),
+        0xF2 => Some(3),
+        0xF3 => Some(2),
+        0xF6 | 0xF7 | 0xF8 | 0xFA | 0xFB | 0xFC | 0xFE | 0xFF => Some(1),
+        _ => None,
+    }
+}
+
+/// Builds a runtime event from a raw status and up to three argument bytes.
+///
+/// The status and framing determine how many argument bytes are meaningful;
+/// padding is ignored and malformed forms are rejected with a diagnostic.
+fn wire_event(status: u8, data1: Option<u8>, data2: Option<u8>) -> Result<Event, String> {
+    let len = wire_len(status).ok_or_else(|| format!("invalid MIDI status {status:#04X}"))?;
+    let mut bytes = vec![status];
+    if len >= 2 {
+        bytes.push(data1.ok_or_else(|| "missing MIDI data byte".to_string())?);
+    }
+    if len >= 3 {
+        bytes.push(data2.ok_or_else(|| "missing MIDI data byte".to_string())?);
+    }
+    if status == 0xF0 {
+        if bytes[2] != 0xF7 {
+            return Err("sysex must be framed by F0 and F7".to_string());
         }
+        if bytes[1] >= 0x80 {
+            return Err("sysex data byte out of range".to_string());
+        }
+        return Ok(Event::SysEx(vec![bytes[1]]));
+    }
+    if bytes[1..].iter().any(|byte| *byte >= 0x80) {
+        return Err(format!(
+            "MIDI data byte out of range for status {status:#04X}"
+        ));
+    }
+    if status <= 0xEF {
+        let message = ChannelMessage::decode(status, &bytes[1..]).map_err(|e| e.to_string())?;
+        Ok(Event::Channel(message))
+    } else {
+        Ok(Event::Wire(bytes))
+    }
+}
+
+/// The implicit module-`00` display: uppercase MIDI bytes, `·` for unused ones.
+fn midi_display(args: [u8; 3]) -> String {
+    let len = wire_len(args[0]).unwrap_or(3);
+    let mut out = String::with_capacity(6);
+    for (index, byte) in args.iter().enumerate() {
+        if index < len {
+            out.push_str(&format!("{byte:02X}"));
+        } else {
+            out.push_str("··");
+        }
+    }
+    out
+}
+
+/// The implicit module-`00` run: emit its three bytes as one MIDI event.
+struct BridgeMacro {
+    call: MacroCall,
+    emitted: bool,
+}
+
+impl BridgeMacro {
+    fn new(call: MacroCall) -> Self {
+        BridgeMacro {
+            call,
+            emitted: false,
+        }
+    }
+}
+
+impl Macro for BridgeMacro {
+    fn resume(&mut self, ctx: &mut MacroCtx) -> Option<Ticks> {
+        if !self.emitted {
+            self.emitted = true;
+            match wire_event(self.call.arg1, Some(self.call.arg2), Some(self.call.arg3)) {
+                Ok(event) => ctx.emit(event),
+                Err(message) => ctx.push(MacroAction::Diagnostic(message)),
+            }
+        }
+        None
     }
 }
 
@@ -824,7 +1068,7 @@ mod tests {
         let p = composition.pattern_mut(PatternId(0)).unwrap();
         p.resize_rows(8).unwrap();
         p.resize_tracks(2).unwrap();
-        p.set_event(0, 0, Event::Macro(MacroCall::new(id, arg1, arg2)));
+        p.set_call(0, 0, Some(MacroCall::new(id, arg1, arg2, 0)));
         composition
     }
 
@@ -854,7 +1098,7 @@ mod tests {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
         // A forbidden global is rejected during compilation, not at runtime.
         let error = runtime
-            .load_module(0x40, r#"(fn run [a1 a2 ctx] (os.execute "ls"))"#)
+            .load_module(0x40, r#"(fn run [ctx arg1 arg2 arg3] (os.execute "ls"))"#)
             .unwrap_err()
             .to_string();
         assert!(error.contains("unknown identifier: os"), "{error}");
@@ -864,7 +1108,7 @@ mod tests {
             .load_module(
                 0x40,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (var leaked 0)
                   (each [_ n (ipairs ["os" "io" "debug" "package" "load"
                                       "loadfile" "dofile" "collectgarbage" "_G"])]
@@ -885,7 +1129,7 @@ mod tests {
     fn compile_errors_report_the_fennel_source_and_cache_nothing() {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
         let error = runtime
-            .load_module(0x40, "(fn run [a1]\n  (emit 0x90 a1")
+            .load_module(0x40, "(fn run [arg1]\n  (emit 0x90 arg1")
             .unwrap_err()
             .to_string();
         assert!(error.contains("module 40.fnl"), "{error}");
@@ -895,7 +1139,7 @@ mod tests {
 
         // The same module id can be loaded successfully afterwards.
         runtime
-            .load_module(0x40, "(fn run [a1 a2 ctx] (emit 0x90 a1 100))")
+            .load_module(0x40, "(fn run [ctx arg1 arg2 arg3] (emit 0x90 arg1 100))")
             .unwrap();
         let engine = run(pattern_with_macro(0x40, 60, 0), &runtime);
         assert_eq!(notes(&engine), vec![(0, 0, 60)]);
@@ -908,10 +1152,10 @@ mod tests {
             .load_module(
                 0x41,
                 r#"
-                (fn run [a1 a2 ctx]
-                  (emit 0x90 a1 100)
+                (fn run [ctx arg1 arg2 arg3]
+                  (emit 0x90 arg1 100)
                   (wait 4)
-                  (emit 0x91 a2 100))
+                  (emit 0x91 arg2 100))
                 "#,
             )
             .unwrap();
@@ -928,10 +1172,10 @@ mod tests {
             .load_module(
                 0x44,
                 r#"
-                (fn run [a1 a2 ctx]
-                  (emit 0x90 a1 100)
+                (fn run [ctx arg1 arg2 arg3]
+                  (emit 0x90 arg1 100)
                   (wait 1)
-                  (emit 0x91 a2 100))
+                  (emit 0x91 arg2 100))
                 "#,
             )
             .unwrap();
@@ -960,7 +1204,7 @@ mod tests {
             .load_module(
                 0x42,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (stop-track false)
                   (wait 2)
                   (emit 0x90 99 1))
@@ -979,7 +1223,7 @@ mod tests {
             .load_module(
                 0x43,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (stop-track true)
                   (wait 2)
                   (emit 0x90 99 1))
@@ -998,7 +1242,7 @@ mod tests {
             .load_module(
                 0x7A,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (for [_ 1 8]
                     (emit 0x90 (math.random 0 127) 100)))
                 "#,
@@ -1022,7 +1266,7 @@ mod tests {
             .load_module(
                 0x7B,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (for [_ 1 8]
                     (emit 0x90 (math.random 0 127) 100)))
                 "#,
@@ -1044,7 +1288,7 @@ mod tests {
             .load_module(
                 0x7C,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (let [rng (random-generator 99)]
                     (for [_ 1 4]
                       (emit 0x90 (rng:next 0 127) 100))
@@ -1076,7 +1320,7 @@ mod tests {
             .load_module(
                 0x7D,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (let [rng (random-generator 1234)]
                     (for [_ 1 4]
                       (emit 0x90 (rng.next 0 127) 100))))
@@ -1095,7 +1339,7 @@ mod tests {
             .load_module(
                 0x7E,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (when (not= (math.type (math.random)) :float)
                     (error "no-argument random should return a float"))
                   (when (not= (math.type (math.random 0)) :integer)
@@ -1123,7 +1367,7 @@ mod tests {
             .load_module(
                 0x7F,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (math.randomseed 1))
                 "#,
             )
@@ -1155,7 +1399,7 @@ mod tests {
     fn macro_errors_are_isolated_and_reported() {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
         runtime
-            .load_module(0x44, r#"(fn run [a1 a2 ctx] (error "boom"))"#)
+            .load_module(0x44, r#"(fn run [ctx arg1 arg2 arg3] (error "boom"))"#)
             .unwrap();
         let engine = run(pattern_with_macro(0x44, 0, 0), &runtime);
         assert!(engine.diagnostics().iter().any(|d| d.contains("boom")));
@@ -1170,7 +1414,7 @@ mod tests {
         };
         let runtime = MacroRuntime::new(limits).unwrap();
         runtime
-            .load_module(0x45, r#"(fn run [a1 a2 ctx] (while true nil))"#)
+            .load_module(0x45, r#"(fn run [ctx arg1 arg2 arg3] (while true nil))"#)
             .unwrap();
         let engine = run(pattern_with_macro(0x45, 0, 0), &runtime);
         assert!(engine
@@ -1187,7 +1431,7 @@ mod tests {
             .load_module(
                 0x46,
                 r#"
-                (fn run [a1 a2 ctx]
+                (fn run [ctx arg1 arg2 arg3]
                   (let [root (get-setting :root)]
                     (set-setting :root (+ root 2))
                     (emit 0x90 (get-setting :root) 1)))
@@ -1210,7 +1454,7 @@ mod tests {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
         // A macro module may not reference the setup-only name at all.
         let error = runtime
-            .load_module(0x47, "(fn run [a1 a2 ctx] (register-command :x))")
+            .load_module(0x47, "(fn run [ctx arg1 arg2 arg3] (register-command :x))")
             .unwrap_err()
             .to_string();
         assert!(
@@ -1228,22 +1472,13 @@ mod tests {
         {
             let p = composition.pattern_mut(child).unwrap();
             p.resize_rows(1).unwrap();
-            p.set_event(
-                0,
-                0,
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    0,
-                    72,
-                    Some(100),
-                )),
-            );
+            p.set_call(0, 0, Some(MacroCall::new(0x00, 0x90, 72, 100)));
         }
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
             p.resize_rows(2).unwrap();
-            p.set_event(0, 0, Event::Macro(MacroCall::new(1, child.value(), 0)));
-            p.set_event(1, 0, Event::Macro(MacroCall::new(2, 240, 0)));
+            p.set_call(0, 0, Some(MacroCall::new(1, child.value(), 0, 0)));
+            p.set_call(1, 0, Some(MacroCall::new(2, 240, 0, 0)));
         }
         let engine = run(composition, &runtime);
         assert!(notes(&engine).iter().any(|(_, _, key)| *key == 72));
@@ -1262,7 +1497,7 @@ mod tests {
                 0x51,
                 r#"
                 (local util (require 0x50))
-                (fn run [a1 a2 ctx] (emit 0x90 util.value 1))
+                (fn run [ctx arg1 arg2 arg3] (emit 0x90 util.value 1))
                 "#,
             )
             .unwrap();
@@ -1307,7 +1542,7 @@ mod tests {
         runtime
             .load_module(
                 0x48,
-                r#"(fn run [a1 a2 ctx] (emit-sysex [0xF0 0x7D 0xF7]))"#,
+                r#"(fn run [ctx arg1 arg2 arg3] (emit-sysex [0xF0 0x7D 0xF7]))"#,
             )
             .unwrap();
         let engine = run(pattern_with_macro(0x48, 0, 0), &runtime);
@@ -1336,11 +1571,270 @@ mod tests {
                 0x56,
                 r#"
                 (local n (require 0x55))
-                (fn run [a1 a2 ctx] (emit 0x90 n 1))
+                (fn run [ctx arg1 arg2 arg3] (emit 0x90 n 1))
                 "#,
             )
             .unwrap();
         let engine = run(pattern_with_macro(0x56, 0, 0), &runtime);
         assert_eq!(notes(&engine), vec![(0, 0, 42)]);
+    }
+
+    fn dctx(track: usize, tick: Ticks, settings: Settings) -> DisplayCtx {
+        DisplayCtx {
+            track,
+            tick,
+            seed: 0,
+            settings,
+        }
+    }
+
+    fn pattern_with_call(call: MacroCall) -> Composition {
+        let mut composition = Composition::new();
+        let p = composition.pattern_mut(PatternId(0)).unwrap();
+        p.resize_rows(8).unwrap();
+        p.resize_tracks(2).unwrap();
+        p.set_call(0, 0, Some(call));
+        composition
+    }
+
+    #[test]
+    fn module_zero_default_run_is_the_midi_bridge() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        // No authored module `00`: the bridge emits the three bytes directly.
+        let engine = run(
+            pattern_with_call(MacroCall::new(0x00, 0x90, 60, 100)),
+            &runtime,
+        );
+        assert_eq!(notes(&engine), vec![(0, 0, 60)]);
+        assert!(
+            engine.diagnostics().is_empty(),
+            "{:?}",
+            engine.diagnostics()
+        );
+    }
+
+    #[test]
+    fn module_zero_authored_run_overrides_the_bridge() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .run_setup(
+                r#"
+                (local M {})
+                (fn M.run [ctx arg1 arg2 arg3] (emit 0x91 arg2 arg3))
+                M
+                "#,
+            )
+            .unwrap();
+        let engine = run(
+            pattern_with_call(MacroCall::new(0x00, 0x90, 62, 80)),
+            &runtime,
+        );
+        // The override shifts to channel 1 instead of the default channel 0.
+        assert_eq!(notes(&engine), vec![(0, 1, 62)]);
+    }
+
+    #[test]
+    fn emit_is_a_direct_effect_without_recursion() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(
+                0x40,
+                r#"
+                (fn run [ctx arg1 arg2 arg3]
+                  (emit 0x90 60 100)
+                  (emit 0x90 61 100))
+                "#,
+            )
+            .unwrap();
+        let engine = run(pattern_with_call(MacroCall::new(0x40, 0, 0, 0)), &runtime);
+        assert_eq!(notes(&engine), vec![(0, 0, 60), (0, 0, 61)]);
+    }
+
+    #[test]
+    fn default_display_renders_midi_bytes_and_dots() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        let settings = Settings::new();
+        let show = |call| runtime.display(call, dctx(0, 0, settings));
+        assert_eq!(
+            show(MacroCall::new(0x00, 0x90, 0x3C, 0x64)),
+            DisplayResult::Text("903C64".to_string())
+        );
+        assert_eq!(
+            show(MacroCall::new(0x00, 0xC0, 0x05, 0x00)),
+            DisplayResult::Text("C005··".to_string())
+        );
+        assert_eq!(
+            show(MacroCall::new(0x00, 0xF8, 0x00, 0x00)),
+            DisplayResult::Text("F8····".to_string())
+        );
+    }
+
+    #[test]
+    fn custom_display_overrides_and_is_cached() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .run_setup(
+                r#"
+                (local M {})
+                (var n 0)
+                (fn M.display [ctx arg1 arg2 arg3]
+                  (set n (+ n 1))
+                  (string.format "%06d" n))
+                M
+                "#,
+            )
+            .unwrap();
+        let settings = Settings::new();
+        let call = MacroCall::new(0x00, 0x90, 0x3C, 0x64);
+        assert_eq!(
+            runtime.display(call, dctx(0, 0, settings)),
+            DisplayResult::Text("000001".to_string())
+        );
+        // The second lookup is served from the cache, so `n` stays at one.
+        assert_eq!(
+            runtime.display(call, dctx(0, 0, settings)),
+            DisplayResult::Text("000001".to_string())
+        );
+        // A different context is a different key.
+        assert_eq!(
+            runtime.display(call, dctx(1, 0, settings)),
+            DisplayResult::Text("000002".to_string())
+        );
+    }
+
+    #[test]
+    fn missing_and_broken_displays_are_reported() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(0x40, "(fn run [ctx arg1 arg2 arg3] nil)")
+            .unwrap();
+        let settings = Settings::new();
+        assert_eq!(
+            runtime.display(MacroCall::new(0x40, 1, 2, 3), dctx(0, 0, settings)),
+            DisplayResult::NoDisplay
+        );
+        runtime
+            .load_module(
+                0x41,
+                r#"
+                (local M {})
+                (fn M.run [ctx arg1 arg2 arg3] nil)
+                (fn M.display [ctx arg1 arg2 arg3] (error "bad"))
+                M
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.display(MacroCall::new(0x41, 1, 2, 3), dctx(0, 0, settings)),
+            DisplayResult::Error
+        );
+        runtime
+            .load_module(
+                0x42,
+                r#"
+                (local M {})
+                (fn M.run [ctx arg1 arg2 arg3] nil)
+                (fn M.display [ctx arg1 arg2 arg3] 42)
+                M
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.display(MacroCall::new(0x42, 1, 2, 3), dctx(0, 0, settings)),
+            DisplayResult::Error
+        );
+    }
+
+    #[test]
+    fn display_cache_is_invalidated_when_a_module_changes() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        let settings = Settings::new();
+        runtime
+            .load_module(
+                0x43,
+                r#"
+                (local M {})
+                (fn M.run [ctx arg1 arg2 arg3] nil)
+                (fn M.display [ctx arg1 arg2 arg3] "AAAAAA")
+                M
+                "#,
+            )
+            .unwrap();
+        let call = MacroCall::new(0x43, 1, 2, 3);
+        assert_eq!(
+            runtime.display(call, dctx(0, 0, settings)),
+            DisplayResult::Text("AAAAAA".to_string())
+        );
+        runtime
+            .load_module(
+                0x43,
+                r#"
+                (local M {})
+                (fn M.run [ctx arg1 arg2 arg3] nil)
+                (fn M.display [ctx arg1 arg2 arg3] "BBBBBB")
+                M
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.display(call, dctx(0, 0, settings)),
+            DisplayResult::Text("BBBBBB".to_string())
+        );
+    }
+
+    #[test]
+    fn emit_handles_short_system_messages_and_rejects_malformed_ones() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(
+                0x40,
+                r#"
+                (fn run [ctx arg1 arg2 arg3]
+                  (emit 0xF8 0 0)
+                  (emit 0xF2 0x01 0x02)
+                  (emit 0xF0 0x7D 0xF7))
+                "#,
+            )
+            .unwrap();
+        let engine = run(pattern_with_call(MacroCall::new(0x40, 0, 0, 0)), &runtime);
+        assert!(
+            engine.diagnostics().is_empty(),
+            "{:?}",
+            engine.diagnostics()
+        );
+        assert!(engine
+            .output()
+            .iter()
+            .any(|te| matches!(&te.event, Event::Wire(bytes) if bytes == &vec![0xF8])));
+        assert!(engine
+            .output()
+            .iter()
+            .any(|te| matches!(&te.event, Event::Wire(bytes) if bytes == &vec![0xF2, 1, 2])));
+        assert!(engine
+            .output()
+            .iter()
+            .any(|te| matches!(&te.event, Event::SysEx(data) if data == &vec![0x7D])));
+
+        // An undefined status is a diagnostic, not a panic or a bad event.
+        let bad = MacroRuntime::new(MacroLimits::default()).unwrap();
+        bad.load_module(0x40, "(fn run [ctx arg1 arg2 arg3] (emit 0xF4 0 0))")
+            .unwrap();
+        let engine = run(pattern_with_call(MacroCall::new(0x40, 0, 0, 0)), &bad);
+        assert!(engine
+            .diagnostics()
+            .iter()
+            .any(|d| d.contains("invalid MIDI status")));
+    }
+
+    #[test]
+    fn undefined_builtins_and_reserved_ranges_are_rejected() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        assert!(runtime.create_macro(MacroCall::new(0x03, 0, 0, 0)).is_err());
+        // `0x80` is now an ordinary (unloaded) user module.
+        assert!(runtime.create_macro(MacroCall::new(0x80, 0, 0, 0)).is_err());
+        // Module `00` always resolves, even with no authored source.
+        assert!(runtime
+            .create_macro(MacroCall::new(0x00, 0x90, 0, 0))
+            .is_ok());
     }
 }

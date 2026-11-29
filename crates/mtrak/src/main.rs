@@ -202,9 +202,12 @@ fn make_backend() -> Box<dyn MidiBackend> {
 mod macro_support {
     use std::collections::BTreeMap;
 
+    use mtrak_core::event::MacroCall;
     use mtrak_core::modules::SETUP;
     use mtrak_engine::macros::MacroFactory;
-    use mtrak_engine::runtime::{MacroLimits, MacroRuntime, RuntimeMacroFactory};
+    use mtrak_engine::runtime::{
+        DisplayCtx, DisplayResult, MacroLimits, MacroRuntime, RuntimeMacroFactory,
+    };
     use mtrak_midi_io::TrackerProject;
     use mtrak_tui::{MacroSource, ProjectCommand};
 
@@ -230,6 +233,10 @@ mod macro_support {
     impl MacroSource for MacroRuntimeSource {
         fn factory(&self) -> Option<Box<dyn MacroFactory>> {
             Some(Box::new(RuntimeMacroFactory::new(self.runtime.clone())))
+        }
+
+        fn display(&self, call: MacroCall, ctx: DisplayCtx) -> DisplayResult {
+            self.runtime.display(call, ctx)
         }
 
         fn reload(

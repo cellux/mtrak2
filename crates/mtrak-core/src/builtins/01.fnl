@@ -1,4 +1,4 @@
 ;; Built-in macro 01: trigger the pattern named by argument 1 on the invoking
-;; track. Argument 2 is ignored.
-(fn run [arg1 arg2]
+;; track. Arguments 2 and 3 are ignored.
+(fn run [ctx arg1 arg2 arg3]
   (trigger arg1))

@@ -148,7 +148,7 @@ mod tests {
         );
         assert!(!set.contains("error"), "{set}");
         let got = eval_string(&mut session, &mut app, "(mtrak.patterns.get-slot 3 0 0)");
-        assert!(got.contains("note-on"), "{got}");
+        assert!(got.contains("macro"), "{got}");
         assert!(got.contains("60"), "{got}");
     }
 
@@ -165,7 +165,7 @@ mod tests {
             assert!(kinds.contains(kind), "{kinds}");
         }
         let types = eval_string(&mut session, &mut app, "(mtrak.events.types)");
-        for kind in ["empty", "channel", "sysex"] {
+        for kind in ["empty", "macro"] {
             assert!(types.contains(kind), "{types}");
         }
         let help = eval_string(&mut session, &mut app, "(mtrak.help)");
@@ -222,7 +222,7 @@ mod tests {
         assert!(!result.contains("error"), "{result}");
         let events = eval_string(&mut session, &mut app, "(mtrak.patterns.events 0x10)");
         assert!(events.contains("60"), "{events}");
-        assert!(events.contains("note-off"), "{events}");
+        assert!(events.contains("macro"), "{events}");
         let slot = eval_string(&mut session, &mut app, "(mtrak.patterns.get-slot 0x10 3 4)");
         assert!(slot.contains("offset"), "{slot}");
     }
@@ -348,19 +348,17 @@ mod tests {
     }
 
     #[test]
-    fn sysex_rejects_out_of_range_bytes() {
+    fn macro_constructor_round_trips_four_bytes() {
         let mut app = test_app();
         let mut session = ReplSession::new().unwrap();
-        let result = eval_string(&mut session, &mut app, "(mtrak.events.sysex 300)");
-        assert!(result.contains("out of range"), "{result}");
-        let result = eval_string(&mut session, &mut app, "(mtrak.events.sysex -1)");
-        assert!(result.contains("out of range"), "{result}");
         let result = eval_string(
             &mut session,
             &mut app,
-            "(mtrak.events.sysex 0xF0 0x7D 0xF7)",
+            "(mtrak.events.macro 0x40 0xF0 0x7D 0xF7)",
         );
+        assert!(result.contains("macro"), "{result}");
         assert!(result.contains("240"), "{result}");
+        assert!(result.contains("125"), "{result}");
     }
 
     #[test]
@@ -451,11 +449,12 @@ mod tests {
         let set = eval_string(
             &mut session,
             &mut app,
-            "(mtrak.patterns.set-slot 3 0 0 (mtrak.events.sysex 0x7D 1 2 3) 0)",
+            "(mtrak.patterns.set-slot 3 0 0 (mtrak.events.macro 0x40 0x7D 1 2) 0)",
         );
         assert!(!set.contains("error"), "{set}");
         let got = eval_string(&mut session, &mut app, "(mtrak.patterns.get-slot 3 0 0)");
-        assert!(got.contains("sysex"), "{got}");
+        assert!(got.contains("macro"), "{got}");
+        assert!(got.contains("125"), "{got}");
     }
 
     #[test]
@@ -852,7 +851,7 @@ mod tests {
         let result = eval_string(
             &mut session,
             &mut app,
-            "(mtrak.patterns.set-slot 0 0 0 {:type \"channel\" :kind \"note-on\" :channel 200 :data1 60 :data2 100})",
+            "(mtrak.patterns.set-slot 0 0 0 (mtrak.events.note-on 200 60 100))",
         );
         assert!(result.contains("channel 200"), "{result}");
     }

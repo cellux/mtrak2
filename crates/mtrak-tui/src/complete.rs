@@ -359,7 +359,7 @@ mod tests {
     fn only_path_commands_complete() {
         let dir = fixture();
         assert_eq!(complete(&format!("bpm {dir}/not")), None);
-        assert_eq!(complete(&format!("event {dir}/not")), None);
+        assert_eq!(complete(&format!("step {dir}/not")), None);
         assert_eq!(complete("read"), None);
         assert_eq!(complete("r"), None);
         assert_eq!(candidates(&format!("bpm {dir}/not")), None);

@@ -7,11 +7,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mtrak_core::composition::{Composition, Pattern, PatternId, Slot};
-use mtrak_core::event::{ChannelKind, ChannelMessage, Event};
-use mtrak_core::modules::{builtin_module, is_builtin_module, is_reserved_module, MODULE_TEMPLATE};
+use mtrak_core::event::{ChannelKind, ChannelMessage, Event, MacroCall};
+use mtrak_core::modules::{
+    builtin_module, is_builtin_module, MODULE_TEMPLATE, USER_MODULE_TEMPLATE,
+};
 use mtrak_core::settings::EffectiveSettings;
 use mtrak_core::timing::{row_ticks, Bpm};
 use mtrak_engine::macros::MacroFactory;
+use mtrak_engine::runtime::{DisplayCtx, DisplayResult};
 use mtrak_engine::scheduler::TimedEvent;
 use mtrak_midi::{MidiBackend, MidiError, OutputManager, PortInfo};
 
@@ -132,10 +135,10 @@ pub enum BrushWidth {
     One,
     /// Two nibbles.
     Two,
-    /// Six nibbles (one three-byte event).
-    Six,
-    /// Ten nibbles (one event plus its offset; offsets visible only).
-    Ten,
+    /// Eight nibbles (one four-byte macro call).
+    Eight,
+    /// Twelve nibbles (one call plus its offset; offsets visible only).
+    Twelve,
     /// The full pattern width.
     Full,
 }
@@ -145,11 +148,11 @@ impl BrushWidth {
     pub fn grow(self, offsets_visible: bool) -> Self {
         match self {
             BrushWidth::One => BrushWidth::Two,
-            BrushWidth::Two if offsets_visible => BrushWidth::Ten,
-            BrushWidth::Two => BrushWidth::Six,
-            BrushWidth::Six if offsets_visible => BrushWidth::Ten,
-            BrushWidth::Six => BrushWidth::Full,
-            BrushWidth::Ten => BrushWidth::Full,
+            BrushWidth::Two if offsets_visible => BrushWidth::Twelve,
+            BrushWidth::Two => BrushWidth::Eight,
+            BrushWidth::Eight if offsets_visible => BrushWidth::Twelve,
+            BrushWidth::Eight => BrushWidth::Full,
+            BrushWidth::Twelve => BrushWidth::Full,
             BrushWidth::Full => BrushWidth::Full,
         }
     }
@@ -159,17 +162,17 @@ impl BrushWidth {
         match self {
             BrushWidth::One => BrushWidth::One,
             BrushWidth::Two => BrushWidth::One,
-            BrushWidth::Six => BrushWidth::Two,
-            BrushWidth::Ten => BrushWidth::Two,
-            BrushWidth::Full if offsets_visible => BrushWidth::Ten,
-            BrushWidth::Full => BrushWidth::Six,
+            BrushWidth::Eight => BrushWidth::Two,
+            BrushWidth::Twelve => BrushWidth::Two,
+            BrushWidth::Full if offsets_visible => BrushWidth::Twelve,
+            BrushWidth::Full => BrushWidth::Eight,
         }
     }
 
     /// Converts a preset that is no longer valid when offsets are hidden.
     pub fn hide_offsets(self) -> Self {
         match self {
-            BrushWidth::Ten => BrushWidth::Six,
+            BrushWidth::Twelve => BrushWidth::Eight,
             other => other,
         }
     }
@@ -179,8 +182,8 @@ impl BrushWidth {
         match self {
             BrushWidth::One => 1,
             BrushWidth::Two => 2,
-            BrushWidth::Six => 6,
-            BrushWidth::Ten => 10,
+            BrushWidth::Eight => 8,
+            BrushWidth::Twelve => 12,
             BrushWidth::Full => nibbles_per_cell.saturating_mul(tracks),
         }
         .max(1)
@@ -316,6 +319,11 @@ pub trait MacroSource {
     fn factory(&self) -> Option<Box<dyn MacroFactory>>;
     /// Rebuilds the runtime from `modules`, returning registered commands.
     fn reload(&mut self, modules: &BTreeMap<u8, String>) -> Result<Vec<ProjectCommand>, String>;
+    /// Returns the display text for a macro call, or `NoDisplay` when the
+    /// module defines no display and the grid should show raw bytes.
+    fn display(&self, _call: MacroCall, _ctx: DisplayCtx) -> DisplayResult {
+        DisplayResult::NoDisplay
+    }
 }
 
 /// The whole application state.
@@ -694,13 +702,13 @@ impl App {
                 let left = cursor_col & !1;
                 (left, (left + 1).min(total_cols - 1))
             }
-            BrushWidth::Six => {
+            BrushWidth::Eight => {
                 let left = (cursor_col / npc) * npc;
-                (left, (left + 5).min(total_cols - 1))
+                (left, (left + 7).min(total_cols - 1))
             }
-            BrushWidth::Ten => {
+            BrushWidth::Twelve => {
                 let left = (cursor_col / npc) * npc;
-                let span = if self.offsets_visible { 10 } else { 6 };
+                let span = if self.offsets_visible { 12 } else { 8 };
                 (left, (left + span - 1).min(total_cols - 1))
             }
             BrushWidth::Full => (0, total_cols - 1),
@@ -778,22 +786,6 @@ impl App {
         }
     }
 
-    /// Whether any cell in `rect` holds a non-inline (opaque) event.
-    fn rect_has_complex(&self, rect: Rect) -> bool {
-        let npc = self.nibbles_per_cell().max(1);
-        let (left, right) = rect.tracks(npc);
-        for row in rect.top..=rect.bottom {
-            for track in left..=right {
-                if let Some(slot) = self.pattern().slot(row, track) {
-                    if !slot.is_empty() && slot.event.inline_hex().is_none() {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// Whether the active edit buffer's offset is out of range.
     pub fn offset_invalid(&self) -> bool {
         self.edit
@@ -803,6 +795,12 @@ impl App {
     }
 
     /// Renders a cell, including the active edit buffer and offset column.
+    ///
+    /// A committed cell always shows two raw macro-ID characters followed by
+    /// six argument cells: the module's `display` result, the raw argument
+    /// bytes when it has no display, or a fire-marker sentinel when the result
+    /// is invalid. The active edit buffer is rendered from its nibbles so
+    /// editing stays responsive and distinguishes blank from zero nibbles.
     pub fn cell_display(&self, row: usize, track: usize) -> String {
         if let Some(edit) = &self.edit {
             if edit.row == row && edit.track == track {
@@ -814,18 +812,49 @@ impl App {
             }
         }
         let Some(slot) = self.pattern().slot(row, track) else {
-            return render_cell("······", Some("0000"), self.offsets_visible);
+            return render_cell("········", Some("0000"), self.offsets_visible);
         };
-        let event = if slot.is_empty() {
-            "······".to_string()
-        } else {
-            match slot.event.inline_hex() {
-                Some(hex) => format!("{hex:<6}").chars().take(6).collect(),
-                None => "◈·····".to_string(),
-            }
+        let event = match slot.event {
+            None => "········".to_string(),
+            Some(call) => self.render_call(row, track, call),
         };
         let offset = format!("{:04X}", slot.offset);
         render_cell(&event, Some(&offset), self.offsets_visible)
+    }
+
+    /// The eight-cell event field for one committed macro call.
+    fn render_call(&self, row: usize, track: usize, call: MacroCall) -> String {
+        let id = format!("{:02X}", call.id);
+        let args = match self.macro_source.as_ref() {
+            Some(source) => {
+                let tick = self
+                    .pattern()
+                    .slot_tick(row, track, self.project.composition.tpb())
+                    .unwrap_or(0);
+                let ctx = DisplayCtx {
+                    track,
+                    tick,
+                    seed: self.project.composition.seed(),
+                    settings: *self.project.composition.global_settings(),
+                };
+                match source.display(call, ctx) {
+                    DisplayResult::Text(text) => text,
+                    DisplayResult::NoDisplay => raw_args(call),
+                    DisplayResult::Error => return format!("{id}🔥🔥🔥"),
+                }
+            }
+            None => raw_args(call),
+        };
+        let width = ratatui::text::Span::raw(&args).width();
+        if width > 6 {
+            return format!("{id}🔥🔥🔥");
+        }
+        let mut out = id;
+        out.push_str(&args);
+        for _ in width..6 {
+            out.push('·');
+        }
+        out
     }
 
     // --- Navigation -----------------------------------------------------------
@@ -1103,11 +1132,6 @@ impl App {
             Action::EditMode => self.set_mode(Mode::Edit),
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
-            Action::OpenEventEditor => {
-                if editing {
-                    self.open_event_command();
-                }
-            }
             Action::HelpScreen
             | Action::FileBrowserScreen
             | Action::PatternScreen
@@ -1146,7 +1170,7 @@ impl App {
         // that growing left and right moves by whole cells symmetrically. The
         // narrower stages keep the byte-aligned behavior.
         let (left, right) = match self.brush_width {
-            BrushWidth::Six | BrushWidth::Ten => {
+            BrushWidth::Eight | BrushWidth::Twelve => {
                 let left = (anchor_col / npc) * npc;
                 (left, (left + brush_width - 1).min(total_cols - 1))
             }
@@ -1263,14 +1287,11 @@ impl App {
         let Some(slot) = self.pattern().slot(row, track) else {
             return;
         };
-        let editable = slot.is_empty() || slot.event.inline_hex().is_some();
-        if editable {
-            self.edit = Some(CellEdit::from_slot(row, track, slot, self.offsets_visible));
-        }
+        self.edit = Some(CellEdit::from_slot(row, track, slot, self.offsets_visible));
     }
 
     fn commit_edit(&mut self, edit: CellEdit) {
-        let event = edit.finalize_event();
+        let event = edit.finalize_call();
         let row_ticks =
             row_ticks(self.project.composition.tpb(), self.pattern().lpb()).unwrap_or(1);
         let existing_offset = self
@@ -1290,7 +1311,7 @@ impl App {
             .and_then(|pattern| pattern.slot_mut(edit.row, edit.track))
         {
             slot.event = event;
-            slot.offset = if slot.event.is_empty() { 0 } else { offset };
+            slot.offset = if slot.event.is_none() { 0 } else { offset };
         }
     }
 
@@ -1316,14 +1337,14 @@ impl App {
             (edit.row, edit.track, edit.offset_visible, self.nibble)
         };
         // Attempt immediate conversion into the committed slot.
-        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_event()) {
+        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_call()) {
             if let Some(slot) = self
                 .project
                 .composition
                 .pattern_mut(self.current)
                 .and_then(|pattern| pattern.slot_mut(row, track))
             {
-                slot.event = event;
+                slot.event = Some(event);
             }
         }
         if offset_visible && nibble >= EVENT_NIBBLES {
@@ -1457,14 +1478,14 @@ impl App {
         if let Some(edit) = self.edit.as_mut() {
             edit.clear_nibble(index);
         }
-        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_event()) {
+        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_call()) {
             if let Some(slot) = self
                 .project
                 .composition
                 .pattern_mut(self.current)
                 .and_then(|pattern| pattern.slot_mut(row, track))
             {
-                slot.event = event;
+                slot.event = Some(event);
             }
         }
         if offset_visible && index >= EVENT_NIBBLES {
@@ -1585,14 +1606,14 @@ impl App {
                         edit.offset[nibble - EVENT_NIBBLES] = Some(0);
                     }
                 }
-                let event = edit.finalize_event();
+                let event = edit.finalize_call();
                 let offset = if offsets_visible {
                     edit.finalize_offset(row_ticks)
                 } else {
                     slot.offset
                 };
                 slot.event = event;
-                slot.offset = if slot.event.is_empty() { 0 } else { offset };
+                slot.offset = if slot.event.is_none() { 0 } else { offset };
             }
         }
     }
@@ -1604,10 +1625,6 @@ impl App {
         } else {
             self.cursor_cell_rect()
         };
-        if self.rect_has_complex(rect) {
-            self.set_message("cannot clear a non-inline event".to_string(), true);
-            return;
-        }
         self.sync_edit();
         self.record_pattern();
         self.clear_rect(rect);
@@ -1619,10 +1636,6 @@ impl App {
 
     fn copy(&mut self) {
         let rect = self.operation_rect();
-        if self.rect_has_complex(rect) {
-            self.set_message("cannot copy a non-inline event".to_string(), true);
-            return;
-        }
         self.clipboard = NibbleClipboard::from_pattern(
             self.pattern(),
             rect.top,
@@ -1643,10 +1656,6 @@ impl App {
 
     fn cut(&mut self) {
         let rect = self.operation_rect();
-        if self.rect_has_complex(rect) {
-            self.set_message("cannot cut a non-inline event".to_string(), true);
-            return;
-        }
         self.clipboard = NibbleClipboard::from_pattern(
             self.pattern(),
             rect.top,
@@ -1702,14 +1711,6 @@ impl App {
         if writes.is_empty() {
             return;
         }
-        for &(row, track) in writes.keys() {
-            if let Some(slot) = self.pattern().slot(row, track) {
-                if !slot.is_empty() && slot.event.inline_hex().is_none() {
-                    self.set_message("paste would overwrite a non-inline event".to_string(), true);
-                    return;
-                }
-            }
-        }
         self.record_pattern();
         let row_ticks =
             row_ticks(self.project.composition.tpb(), self.pattern().lpb()).unwrap_or(1);
@@ -1720,7 +1721,7 @@ impl App {
             .pattern_mut(self.current)
             .expect("current pattern");
         for ((row, track), edit) in writes {
-            let event = edit.finalize_event();
+            let event = edit.finalize_call();
             let existing = pattern
                 .slot(row, track)
                 .map(|slot| slot.offset)
@@ -1732,7 +1733,7 @@ impl App {
             };
             if let Some(slot) = pattern.slot_mut(row, track) {
                 slot.event = event;
-                slot.offset = if slot.event.is_empty() { 0 } else { offset };
+                slot.offset = if slot.event.is_none() { 0 } else { offset };
             }
         }
         self.after_pattern_change();
@@ -1842,19 +1843,14 @@ impl App {
         self.record_pattern();
         self.edit = None;
         self.edit_recorded = false;
-        let event = Event::Channel(ChannelMessage::with_data(
-            ChannelKind::NoteOn,
-            channel,
-            note,
-            Some(velocity),
-        ));
+        let call = MacroCall::new(0x00, 0x90 | (channel & 0x0F), note, velocity);
         if let Some(slot) = self
             .project
             .composition
             .pattern_mut(self.current)
             .and_then(|pattern| pattern.slot_mut(self.row, self.track))
         {
-            slot.event = event;
+            slot.event = Some(call);
             slot.offset = 0;
         }
         self.dirty = true;
@@ -1875,19 +1871,14 @@ impl App {
         self.record_pattern();
         self.edit = None;
         self.edit_recorded = false;
-        let event = Event::Channel(ChannelMessage::with_data(
-            ChannelKind::NoteOn,
-            channel,
-            note,
-            Some(velocity),
-        ));
+        let call = MacroCall::new(0x00, 0x90 | (channel & 0x0F), note, velocity);
         if let Some(slot) = self
             .project
             .composition
             .pattern_mut(self.current)
             .and_then(|pattern| pattern.slot_mut(row, self.track))
         {
-            slot.event = event;
+            slot.event = Some(call);
             slot.offset = offset;
         }
         self.dirty = true;
@@ -1927,21 +1918,21 @@ impl App {
             let Some(slot) = self.pattern().slot(row, self.track) else {
                 continue;
             };
-            let Event::Channel(message) = &slot.event else {
+            // Only module-`00` raw-MIDI calls supply note defaults.
+            let Some(call) = slot.event else {
                 continue;
             };
-            if !channel_found {
-                if let Some(value) = message.channel {
-                    channel = value;
-                    channel_found = true;
-                }
+            if call.id != 0x00 || !(0x80..=0xEF).contains(&call.arg1) {
+                continue;
             }
-            if !velocity_found && matches!(message.kind, ChannelKind::NoteOn | ChannelKind::NoteOff)
-            {
-                if let Some(value) = message.data2 {
-                    velocity = value;
-                    velocity_found = true;
-                }
+            if !channel_found {
+                channel = call.arg1 & 0x0F;
+                channel_found = true;
+            }
+            let kind = call.arg1 >> 4;
+            if !velocity_found && matches!(kind, 0x8 | 0x9) {
+                velocity = call.arg3;
+                velocity_found = true;
             }
             if channel_found && velocity_found {
                 break;
@@ -2161,45 +2152,12 @@ impl App {
         self.pause_for_command();
     }
 
-    fn open_event_command(&mut self) {
-        let (row, track) = (self.row, self.track);
-        let Some(slot) = self.pattern().slot(row, track) else {
-            return;
-        };
-        if slot.is_empty() {
-            return;
-        }
-        let Ok(bytes) = slot.event.to_event_bytes() else {
-            self.set_message("this event has no editable byte form".to_string(), true);
-            return;
-        };
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        for byte in &bytes {
-            use std::fmt::Write;
-            let _ = write!(hex, "{byte:02X}");
-        }
-        // The status line draws the leading colon, so the buffer holds the
-        // command body only.
-        let text = format!("event {hex}");
-        if self.mode.is_musical() {
-            self.previous_mode = self.mode;
-        }
-        self.command_failed = false;
-        self.path_completion = None;
-        self.input = LineEditor::from_text(&text);
-        // Place the cursor on the first event nibble (after "event ").
-        self.input.set_cursor("event ".len());
-        self.set_mode(Mode::Command);
-        self.pause_for_command();
-    }
-
     /// Executes a parsed command.
     pub fn execute(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Read(path) => return self.load(path),
             Command::Write(path) => return self.save(path),
             Command::Export(path) => return self.export(path),
-            Command::Event(bytes) => return self.commit_event_bytes(&bytes),
             Command::Step(value) => {
                 self.record_step = u8::try_from(value)
                     .map_err(|_| format!("recording step is too large: {value}"))?;
@@ -2342,33 +2300,13 @@ impl App {
             },
             Command::Help => {
                 self.set_message(
-                    "read write export bpm tpb lpb root scale mode rows tracks pattern port event step transpose seed"
+                    "read write export bpm tpb lpb root scale mode rows tracks pattern port step transpose seed"
                         .to_string(),
                     false,
                 );
             }
         }
         self.dirty = true;
-        Ok(())
-    }
-
-    fn commit_event_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let event = Event::from_event_bytes(bytes).map_err(|e| e.to_string())?;
-        let (row, track) = (self.row, self.track);
-        self.sync_edit();
-        self.record_pattern();
-        if let Some(slot) = self
-            .project
-            .composition
-            .pattern_mut(self.current)
-            .and_then(|pattern| pattern.slot_mut(row, track))
-        {
-            slot.event = event;
-            if slot.event.is_empty() {
-                slot.offset = 0;
-            }
-        }
-        self.after_pattern_change();
         Ok(())
     }
 
@@ -2622,15 +2560,13 @@ impl App {
 
     /// Whether a module cell is selectable (defined built-in, setup, or user).
     pub fn module_available(&self, id: u8) -> bool {
-        if is_reserved_module(id) {
-            return false;
-        }
         if id == 0 {
             return true;
         }
         if is_builtin_module(id) {
             return builtin_module(id).is_some();
         }
+        // Every `0x40`–`0xFF` ID is a user module slot.
         true
     }
 
@@ -2701,7 +2637,12 @@ impl App {
             return;
         }
         if !self.module_readonly(id) && !self.project.modules.contains_key(&id) {
-            self.project.modules.insert(id, MODULE_TEMPLATE.to_string());
+            let template = if id == 0 {
+                MODULE_TEMPLATE.to_string()
+            } else {
+                USER_MODULE_TEMPLATE.to_string()
+            };
+            self.project.modules.insert(id, template);
         }
         let source = self.module_source(id).unwrap_or_default();
         self.module_id = id;
@@ -2790,7 +2731,7 @@ impl App {
                 }
             }
             (ChooserKind::Code, ChooserClipboard::Module { source, .. }) => {
-                if self.module_readonly(dest) || is_reserved_module(dest) {
+                if self.module_readonly(dest) {
                     self.set_message(format!("module {dest:02X} cannot be overwritten"), true);
                     return;
                 }
@@ -3935,6 +3876,11 @@ fn fresh_seed() -> u64 {
     x ^ (x >> 31)
 }
 
+/// The raw three argument bytes of a call, as six uppercase hex characters.
+fn raw_args(call: MacroCall) -> String {
+    format!("{:02X}{:02X}{:02X}", call.arg1, call.arg2, call.arg3)
+}
+
 fn render_cell(event: &str, offset: Option<&str>, offsets_visible: bool) -> String {
     match (offsets_visible, offset) {
         (true, Some(offset)) => format!("{event}+{offset}"),
@@ -3992,7 +3938,7 @@ fn chromatic_map() -> Vec<(char, u8)> {
 mod tests {
     use super::*;
     use crate::test_support::{cwd_guard, cwd_lock};
-    use mtrak_core::event::{MacroCall, MetaEvent};
+    use mtrak_core::event::MacroCall;
     use mtrak_midi::MockBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4031,17 +3977,13 @@ mod tests {
         app
     }
 
-    fn note(key: u8, velocity: u8) -> Event {
-        Event::Channel(ChannelMessage::with_data(
-            ChannelKind::NoteOn,
-            0,
-            key,
-            Some(velocity),
-        ))
+    /// A module-`00` note-on macro call, or `None` for an empty slot.
+    fn note(key: u8, velocity: u8) -> Option<MacroCall> {
+        Some(MacroCall::new(0x00, 0x90, key, velocity))
     }
 
-    fn slot_event(app: &App, row: usize, track: usize) -> Event {
-        app.pattern().slot(row, track).unwrap().event.clone()
+    fn slot_event(app: &App, row: usize, track: usize) -> Option<MacroCall> {
+        app.pattern().slot(row, track).unwrap().event
     }
 
     fn type_hex(app: &mut App, hex: &str) {
@@ -4053,32 +3995,32 @@ mod tests {
     #[test]
     fn nibble_cursor_wraps_across_tracks() {
         let mut app = app_with(4, 3);
-        // Move right through all six event nibbles.
-        for _ in 0..5 {
+        // Move right through all eight event nibbles.
+        for _ in 0..7 {
             app.apply(Action::MoveRight);
         }
-        assert_eq!(app.cursor(), (0, 0, 5));
+        assert_eq!(app.cursor(), (0, 0, 7));
         app.apply(Action::MoveRight);
         assert_eq!(app.cursor(), (0, 1, 0), "wraps to the next track");
         app.apply(Action::MoveLeft);
-        assert_eq!(app.cursor(), (0, 0, 5), "wraps back");
+        assert_eq!(app.cursor(), (0, 0, 7), "wraps back");
         app.apply(Action::MoveLeft);
-        assert_eq!(app.cursor(), (0, 0, 4));
+        assert_eq!(app.cursor(), (0, 0, 6));
     }
 
     #[test]
     fn offsets_skip_the_plus_separator() {
         let mut app = app_with(4, 2);
         app.apply(Action::ToggleOffsets);
-        assert_eq!(app.nibbles_per_cell(), 10);
-        for _ in 0..5 {
+        assert_eq!(app.nibbles_per_cell(), 12);
+        for _ in 0..7 {
             app.apply(Action::MoveRight);
         }
-        assert_eq!(app.cursor(), (0, 0, 5));
+        assert_eq!(app.cursor(), (0, 0, 7));
         app.apply(Action::MoveRight);
-        assert_eq!(app.cursor(), (0, 0, 6), "first offset nibble");
+        assert_eq!(app.cursor(), (0, 0, 8), "first offset nibble");
         let display = app.cell_display(0, 0);
-        assert_eq!(display.chars().nth(6), Some('+'));
+        assert_eq!(display.chars().nth(8), Some('+'));
         // Four more moves reach the next track's first event nibble.
         for _ in 0..4 {
             app.apply(Action::MoveRight);
@@ -4089,28 +4031,28 @@ mod tests {
     #[test]
     fn typing_commits_immediately_and_undoes_per_cell_session() {
         let mut app = app_with(4, 2);
-        type_hex(&mut app, "903C64");
+        type_hex(&mut app, "00903C64");
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
         app.apply(Action::Undo);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
         app.apply(Action::Redo);
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
     }
 
     #[test]
-    fn leaving_a_partial_cell_zero_fills_and_clears_reserved_values() {
+    fn leaving_a_partial_cell_zero_fills_the_missing_bytes() {
         let mut app = app_with(4, 2);
-        // Only the first four nibbles of a note-on are entered.
-        type_hex(&mut app, "903C");
+        // Only the first six nibbles of a note-on are entered.
+        type_hex(&mut app, "00903C");
         app.apply(Action::MoveDown);
         assert_eq!(slot_event(&app, 0, 0), note(60, 0));
-        // An all-zero buffer normalizes to reserved macro 00 and is cleared.
+        // A fully typed call, even one whose ID is zero, is a valid slot.
         app.apply(Action::TopLeft);
         app.apply(Action::MoveDown);
         app.apply(Action::MoveUp);
-        type_hex(&mut app, "000000");
+        type_hex(&mut app, "00000000");
         app.apply(Action::MoveDown);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), Some(MacroCall::new(0, 0, 0, 0)));
     }
 
     #[test]
@@ -4118,9 +4060,9 @@ mod tests {
         // One track, so the last offset nibble does not wrap away from the cell.
         let mut app = app_with(4, 1);
         app.apply(Action::ToggleOffsets);
-        type_hex(&mut app, "903C640018");
+        type_hex(&mut app, "00903C640018");
         assert!(app.offset_invalid());
-        app.nibble = 8;
+        app.nibble = 10;
         type_hex(&mut app, "00");
         assert!(!app.offset_invalid());
     }
@@ -4130,7 +4072,7 @@ mod tests {
         let mut app = app_with(4, 2);
         app.apply(Action::ToggleOffsets);
         // row_ticks = tpb 24 / lpb 4 = 6, so valid offsets are 0..5.
-        type_hex(&mut app, "903C640018");
+        type_hex(&mut app, "00903C640018");
         assert_eq!(app.cursor(), (0, 1, 0), "wrapped after the offset nibbles");
         assert_eq!(app.pattern().slot(0, 0).unwrap().offset, 5);
     }
@@ -4142,7 +4084,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
@@ -4175,19 +4117,19 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 1, note(62, 100));
+            .set_call(0, 1, note(62, 100));
         // Full-width brush covers both tracks.
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
-        assert_eq!(slot_event(&app, 0, 1), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
+        assert_eq!(slot_event(&app, 0, 1), None);
         app.apply(Action::Undo);
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
         assert_eq!(slot_event(&app, 0, 1), note(62, 100));
@@ -4201,18 +4143,18 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(0, 0, note(60, 100));
+                .set_call(0, 0, note(60, 100));
             app.project
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(0, 1, note(62, 100));
+                .set_call(0, 1, note(62, 100));
             // A non-zero nibble must not turn `.` into a partial byte clear.
             app.apply(Action::MoveRight);
             app.apply(Action::MoveRight);
             app.set_mode(mode);
             app.apply(Action::ClearBlock);
-            assert_eq!(slot_event(&app, 0, 0), Event::Empty, "{mode:?}");
+            assert_eq!(slot_event(&app, 0, 0), None, "{mode:?}");
             assert_eq!(
                 slot_event(&app, 0, 1),
                 note(62, 100),
@@ -4242,7 +4184,7 @@ mod tests {
         app.tick_playback(25_000);
         app.handle_key(Key::ctrl(Code::Char('r')));
         app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
         assert!(
             !app.play_events.iter().any(|timed| {
                 matches!(
@@ -4267,10 +4209,10 @@ mod tests {
     #[test]
     fn copy_paste_preserves_nibble_alignment() {
         let mut app = app_with(4, 2);
-        type_hex(&mut app, "903C64");
+        type_hex(&mut app, "00903C64");
         app.apply(Action::TopLeft);
         app.apply(Action::BrushWider);
-        app.apply(Action::BrushWider); // six nibbles
+        app.apply(Action::BrushWider); // eight nibbles
         app.apply(Action::Copy);
         app.row = 2;
         app.track = 0;
@@ -4284,12 +4226,12 @@ mod tests {
     #[test]
     fn cut_clears_the_whole_touched_slots() {
         let mut app = app_with(4, 2);
-        type_hex(&mut app, "903C64");
+        type_hex(&mut app, "00903C64");
         app.apply(Action::TopLeft);
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Cut);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
         assert!(!app.clipboard.is_empty());
     }
 
@@ -4300,79 +4242,17 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 1, note(62, 100));
+            .set_call(0, 1, note(62, 100));
         // A two-nibble brush only touches track 0.
         app.apply(Action::BrushWider);
         app.apply(Action::InsertBlock);
         assert_eq!(slot_event(&app, 1, 0), note(60, 100));
         assert_eq!(slot_event(&app, 0, 1), note(62, 100), "track 1 unmoved");
-    }
-
-    #[test]
-    fn enter_on_a_nonempty_cell_prepopulates_the_event_command() {
-        let mut app = app_with(4, 2);
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(0, 0, note(60, 100));
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(app.mode(), Mode::Command);
-        assert_eq!(app.input_text(), "event 903C64");
-        assert_eq!(app.input_cursor(), "event ".len());
-    }
-
-    #[test]
-    fn event_command_accepts_spaced_and_compact_bytes() {
-        let mut app = app_with(4, 2);
-        app.handle_key(Key::ch(':'));
-        type_hex(&mut app, "event 90 64 3F");
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(app.mode(), Mode::Edit);
-        assert_eq!(slot_event(&app, 0, 0), note(0x64, 0x3F));
-    }
-
-    #[test]
-    fn event_command_detects_macros() {
-        let mut app = app_with(4, 2);
-        app.handle_key(Key::ch(':'));
-        type_hex(&mut app, "event 01 05 00");
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(
-            slot_event(&app, 0, 0),
-            Event::Macro(MacroCall::new(1, 5, 0))
-        );
-    }
-
-    #[test]
-    fn invalid_event_command_keeps_command_mode_in_error_state() {
-        let mut app = app_with(4, 2);
-        app.handle_key(Key::ch(':'));
-        type_hex(&mut app, "event 90 64");
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(app.mode(), Mode::Command, "mode remains open");
-        assert!(app.command_failed());
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
-    }
-
-    #[test]
-    fn complex_events_round_trip_through_the_command_editor() {
-        let mut app = app_with(4, 2);
-        let tempo = Event::Meta(MetaEvent::Tempo(500_000));
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(0, 0, tempo.clone());
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(app.input_text(), "event FF510307A120");
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(slot_event(&app, 0, 0), tempo);
     }
 
     #[test]
@@ -4396,7 +4276,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.start_playback();
         assert!(app.is_playing());
         // 24 TPB / 4 LPB = 6 ticks per row, 8 rows = 48 ticks at 120 BPM.
@@ -4835,7 +4715,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.execute(Command::PatternNew(Some(4))).unwrap();
         app.apply(Action::OpenChooser);
         app.chooser.as_mut().unwrap().cursor = 0;
@@ -4888,13 +4768,13 @@ mod tests {
     #[test]
     fn per_pattern_undo_histories_are_isolated() {
         let mut app = app_with(4, 2);
-        type_hex(&mut app, "903C64"); // pattern 0
+        type_hex(&mut app, "00903C64"); // pattern 0
         app.execute(Command::PatternNew(Some(4))).unwrap();
         let second = app.current_pattern();
-        type_hex(&mut app, "904064"); // pattern 1
+        type_hex(&mut app, "00904064"); // pattern 1
         app.execute(Command::PatternSelect(PatternId(0))).unwrap();
         app.apply(Action::Undo);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
         assert_eq!(
             app.project()
                 .composition
@@ -4915,13 +4795,13 @@ mod tests {
         assert_eq!(app.cursor(), (0, 0, 1));
         app.handle_key(Key::new(Code::Backspace));
         assert_eq!(app.cursor(), (0, 0, 0), "the cursor steps back");
-        assert_eq!(app.cell_display(0, 0), "······", "the digit is gone");
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(app.cell_display(0, 0), "········", "the digit is gone");
+        assert_eq!(slot_event(&app, 0, 0), None);
 
         // The erased nibble can be retyped immediately.
         app.handle_key(Key::ch('9'));
         assert_eq!(app.cursor(), (0, 0, 1));
-        assert_eq!(app.cell_display(0, 0), "9·····");
+        assert_eq!(app.cell_display(0, 0), "9·······");
     }
 
     #[test]
@@ -4931,40 +4811,40 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         for _ in 0..3 {
             app.handle_key(Key::new(Code::Right));
         }
         assert_eq!(app.cursor(), (0, 0, 3));
-        assert_eq!(app.cell_display(0, 0), "903C64");
+        assert_eq!(app.cell_display(0, 0), "00903C64");
 
         app.handle_key(Key::new(Code::Backspace));
         assert_eq!(app.cursor(), (0, 0, 2));
-        assert_eq!(app.cell_display(0, 0), "90·C64");
+        assert_eq!(app.cell_display(0, 0), "00·03C64");
         assert_eq!(slot_event(&app, 0, 0), note(60, 100), "slot untouched");
 
         // Retyping restores the complete event.
-        app.handle_key(Key::ch('3'));
+        app.handle_key(Key::ch('9'));
         assert_eq!(app.cursor(), (0, 0, 3));
-        assert_eq!(app.cell_display(0, 0), "903C64");
+        assert_eq!(app.cell_display(0, 0), "00903C64");
     }
 
     #[test]
     fn backspace_clears_offset_nibbles_too() {
         let mut app = app_with(4, 1);
         app.apply(Action::ToggleOffsets);
-        assert_eq!(app.cell_display(0, 0), "······+0000");
-        for _ in 0..7 {
+        assert_eq!(app.cell_display(0, 0), "········+0000");
+        for _ in 0..8 {
             app.apply(Action::MoveRight);
         }
         app.handle_key(Key::ch('8'));
-        assert_eq!(app.cursor(), (0, 0, 8));
+        assert_eq!(app.cursor(), (0, 0, 9));
         app.handle_key(Key::new(Code::Backspace));
-        assert_eq!(app.cursor(), (0, 0, 7));
+        assert_eq!(app.cursor(), (0, 0, 8));
         assert_eq!(
             app.cell_display(0, 0),
-            "······+0·00",
-            "the typed 8 is blanked again"
+            "········+·000",
+            "the typed offset nibble is blanked again"
         );
     }
 
@@ -4976,7 +4856,7 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(row, 0, note(60 + row as u8, 100));
+                .set_call(row, 0, note(60 + row as u8, 100));
         }
         for _ in 0..3 {
             app.apply(Action::MoveDown);
@@ -4995,7 +4875,7 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(row, 0, note(60 + row as u8, 100));
+                .set_call(row, 0, note(60 + row as u8, 100));
         }
         for _ in 0..6 {
             app.apply(Action::MoveDown);
@@ -5015,7 +4895,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(1, 0, note(60, 100));
+            .set_call(1, 0, note(60, 100));
         app.handle_key(Key::new(Code::Backspace));
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
 
@@ -5026,12 +4906,12 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(1, 0, note(60, 100));
+            .set_call(1, 0, note(60, 100));
         app.handle_key(Key::ch('9'));
         app.handle_key(Key::new(Code::Backspace));
         assert_eq!(app.cursor(), (0, 0, 0));
         app.handle_key(Key::new(Code::Backspace));
-        assert!(slot_event(&app, 0, 0).is_empty(), "no row shift");
+        assert!(slot_event(&app, 0, 0).is_none(), "no row shift");
         assert_eq!(slot_event(&app, 1, 0), note(60, 100));
     }
 
@@ -5076,10 +4956,10 @@ mod tests {
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
         assert_eq!(slot_event(&app, 1, 0), note(62, 100));
         app.handle_key(Key::ctrl(Code::Char('z')));
-        assert_eq!(slot_event(&app, 1, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 1, 0), None);
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
         app.handle_key(Key::ctrl(Code::Char('z')));
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
         app.handle_key(Key::ctrl(Code::Char('y')));
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
     }
@@ -5099,7 +4979,7 @@ mod tests {
         app.handle_key(Key::ch('z'));
         assert_eq!(sent.borrow().as_slice(), &[vec![0x90, 60, 100]]);
         assert_eq!(app.cursor(), (0, 0, 0));
-        assert!(slot_event(&app, 0, 0).is_empty());
+        assert!(slot_event(&app, 0, 0).is_none());
         assert!(!app.is_dirty(), "PLAY never mutates pattern data");
     }
 
@@ -5119,47 +4999,22 @@ mod tests {
     }
 
     #[test]
-    fn channel_and_velocity_inherit_independently_from_earlier_rows() {
+    fn note_entry_defaults_come_from_earlier_module_zero_calls() {
         let mut app = app_with(8, 1);
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(
-                0,
-                0,
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::ControlChange,
-                    channel: Some(5),
-                    data1: Some(7),
-                    data2: Some(99),
-                }),
-            );
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(
-                1,
-                0,
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::NoteOn,
-                    channel: None,
-                    data1: Some(60),
-                    data2: Some(42),
-                }),
-            );
+        let pattern = app.project.composition.pattern_mut(PatternId(0)).unwrap();
+        // A control change supplies only a channel.
+        pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0xB5, 7, 99)));
+        // A non-MIDI macro call is ignored by the default scan.
+        pattern.set_call(1, 0, Some(MacroCall::new(0x41, 0, 0, 0)));
         app.handle_key(Key::ctrl(Code::Char('r')));
         app.apply(Action::MoveDown);
         app.apply(Action::MoveDown);
         app.handle_key(Key::ch('z'));
-        let expected = Event::Channel(ChannelMessage::with_data(
-            ChannelKind::NoteOn,
-            5,
-            60,
-            Some(42),
-        ));
-        assert_eq!(slot_event(&app, 2, 0), expected);
+        assert_eq!(
+            slot_event(&app, 2, 0),
+            Some(MacroCall::new(0x00, 0x95, 60, 100)),
+            "channel 5 is inherited; velocity defaults to 100"
+        );
     }
 
     #[test]
@@ -5195,7 +5050,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.handle_key(Key::ctrl(Code::Char('r')));
         let before = app.pattern().clone();
         let cursor = app.cursor();
@@ -5214,7 +5069,6 @@ mod tests {
             Action::Copy,
             Action::Paste,
             Action::ToggleOffsets,
-            Action::OpenEventEditor,
         ] {
             app.apply(action);
         }
@@ -5232,12 +5086,12 @@ mod tests {
     fn undo_and_redo_work_in_play_and_rec() {
         for mode in [Mode::Play, Mode::Rec] {
             let mut app = app_with(4, 1);
-            type_hex(&mut app, "903C64");
+            type_hex(&mut app, "00903C64");
             assert_eq!(slot_event(&app, 0, 0), note(60, 100));
             app.handle_key(Key::ctrl(Code::Char('r')));
             app.set_mode(mode);
             app.handle_key(Key::ctrl(Code::Char('z')));
-            assert_eq!(slot_event(&app, 0, 0), Event::Empty, "{mode:?}");
+            assert_eq!(slot_event(&app, 0, 0), None, "{mode:?}");
             app.handle_key(Key::ctrl(Code::Char('y')));
             assert_eq!(slot_event(&app, 0, 0), note(60, 100), "{mode:?}");
         }
@@ -5254,7 +5108,7 @@ mod tests {
         assert_eq!(app.cursor(), (1, 0, 1));
         assert_ne!(
             slot_event(&app, 1, 0),
-            Event::Empty,
+            None,
             "the partial edit was finalized, not discarded"
         );
         app.handle_key(Key::ctrl(Code::Char('e')));
@@ -5264,7 +5118,7 @@ mod tests {
         let mut app = app_with(4, 1);
         app.handle_key(Key::ctrl(Code::Char('r')));
         app.handle_key(Key::ctrl(Code::Char('e')));
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
+        assert_eq!(slot_event(&app, 0, 0), None);
     }
 
     #[test]
@@ -5526,78 +5380,18 @@ mod tests {
         let cases = [
             // Existing note: channel and velocity are kept.
             (
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    5,
-                    72,
-                    Some(42),
-                )),
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    5,
-                    60,
-                    Some(42),
-                )),
+                MacroCall::new(0x00, 0x95, 72, 42),
+                MacroCall::new(0x00, 0x95, 60, 42),
             ),
             // Non-note channel event: channel is kept, velocity is defaulted.
             (
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::ControlChange,
-                    channel: Some(3),
-                    data1: Some(7),
-                    data2: Some(99),
-                }),
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    3,
-                    60,
-                    Some(100),
-                )),
-            ),
-            // Only a velocity: channel is defaulted.
-            (
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::NoteOn,
-                    channel: None,
-                    data1: Some(60),
-                    data2: Some(88),
-                }),
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    0,
-                    60,
-                    Some(88),
-                )),
+                MacroCall::new(0x00, 0xB3, 7, 99),
+                MacroCall::new(0x00, 0x93, 60, 100),
             ),
             // Note-off velocities count too.
             (
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::NoteOff,
-                    channel: Some(9),
-                    data1: Some(60),
-                    data2: Some(64),
-                }),
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    9,
-                    60,
-                    Some(64),
-                )),
-            ),
-            // Only a channel: velocity is defaulted.
-            (
-                Event::Channel(ChannelMessage {
-                    kind: ChannelKind::NoteOn,
-                    channel: Some(9),
-                    data1: Some(60),
-                    data2: None,
-                }),
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    9,
-                    60,
-                    Some(100),
-                )),
+                MacroCall::new(0x00, 0x89, 60, 64),
+                MacroCall::new(0x00, 0x99, 60, 64),
             ),
         ];
         for (existing, expected) in cases {
@@ -5606,13 +5400,13 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(0, 0, existing.clone());
+                .set_call(0, 0, Some(existing));
             app.handle_key(Key::ctrl(Code::Char('r')));
             app.handle_key(Key::ch('z'));
             assert_eq!(
                 slot_event(&app, 0, 0),
-                expected,
-                "existing event {existing:?}"
+                Some(expected),
+                "existing call {existing:?}"
             );
         }
     }
@@ -5629,16 +5423,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(
-                0,
-                0,
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    5,
-                    72,
-                    Some(42),
-                )),
-            );
+            .set_call(0, 0, Some(MacroCall::new(0x00, 0x95, 72, 42)));
         app.handle_key(Key::ctrl(Code::Char('r')));
         app.handle_key(Key::ch('z'));
         assert_eq!(sent.borrow().as_slice(), &[vec![0x95, 60, 42]]);
@@ -5760,19 +5545,20 @@ mod tests {
         {
             let pattern = app.project.composition.pattern_mut(child).unwrap();
             pattern.resize_rows(4).unwrap();
-            pattern.set_event(0, 0, note(60, 100));
-            pattern.set_event(3, 0, note(64, 100));
+            pattern.set_call(0, 0, note(60, 100));
+            pattern.set_call(3, 0, note(64, 100));
         }
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(
+            .set_call(
                 0,
                 0,
-                Event::Macro(MacroCall::new(
+                Some(MacroCall::new(
                     mtrak_core::event::macro_id::BUILTIN_TRIGGER,
                     child.value(),
+                    0,
                     0,
                 )),
             );
@@ -5811,28 +5597,13 @@ mod tests {
     }
 
     #[test]
-    fn smf_escape_round_trips_through_the_command_editor() {
-        let mut app = app_with(4, 2);
-        let escape = Event::SmfEscape(vec![0x01, 0x02, 0x03]);
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(0, 0, escape.clone());
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(app.input_text(), "event F703010203");
-        app.handle_key(Key::new(Code::Enter));
-        assert_eq!(slot_event(&app, 0, 0), escape);
-    }
-
-    #[test]
     fn copy_paste_includes_offsets_when_visible() {
         let mut app = app_with(4, 2);
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
@@ -5899,12 +5670,12 @@ mod tests {
     #[test]
     fn pattern_content_history_is_discarded_on_replacement() {
         let mut app = app_with(4, 2);
-        type_hex(&mut app, "903C64");
+        type_hex(&mut app, "00903C64");
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.apply(Action::OpenChooser);
         app.chooser.as_mut().unwrap().cursor = 0;
         app.handle_key(Key::ctrl(Code::Char('c')));
@@ -5937,7 +5708,7 @@ mod tests {
         app.apply(Action::BrushWider);
         assert_eq!(app.brush_width(), BrushWidth::Two);
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Six);
+        assert_eq!(app.brush_width(), BrushWidth::Eight);
         app.apply(Action::BrushWider);
         assert_eq!(
             app.brush_width(),
@@ -5947,18 +5718,18 @@ mod tests {
 
         let mut app = app_with(4, 2);
         app.apply(Action::ToggleOffsets);
-        app.brush_width = BrushWidth::Six;
+        app.brush_width = BrushWidth::Eight;
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Ten);
+        assert_eq!(app.brush_width(), BrushWidth::Twelve);
         app.apply(Action::BrushWider);
         assert_eq!(app.brush_width(), BrushWidth::Full);
         app.apply(Action::BrushNarrower);
-        assert_eq!(app.brush_width(), BrushWidth::Ten);
+        assert_eq!(app.brush_width(), BrushWidth::Twelve);
         app.apply(Action::ToggleOffsets);
         assert_eq!(
             app.brush_width(),
-            BrushWidth::Six,
-            "hiding offsets converts ten to six"
+            BrushWidth::Eight,
+            "hiding offsets converts twelve to eight"
         );
     }
 
@@ -5969,14 +5740,14 @@ mod tests {
         app.nibble = 0;
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Six);
+        assert_eq!(app.brush_width(), BrushWidth::Eight);
         assert_eq!(
             app.brush_rect(),
             Rect {
                 top: 0,
                 bottom: 0,
-                left: 6,
-                right: 11
+                left: 8,
+                right: 15
             }
         );
         assert_eq!(app.cursor(), (0, 1, 0), "the logical cursor is unchanged");
@@ -6007,14 +5778,14 @@ mod tests {
         );
 
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Six);
+        assert_eq!(app.brush_width(), BrushWidth::Eight);
         assert_eq!(
             app.brush_rect(),
             Rect {
                 top: 0,
                 bottom: 0,
                 left: 0,
-                right: 5
+                right: 7
             },
             "the cell containing nibble 3"
         );
@@ -6022,10 +5793,10 @@ mod tests {
         app.apply(Action::BrushWider);
         assert_eq!(app.brush_width(), BrushWidth::Full);
         assert_eq!(app.brush_rect().left, 0);
-        assert_eq!(app.brush_rect().right, 11, "the whole row");
+        assert_eq!(app.brush_rect().right, 15, "the whole row");
 
         app.apply(Action::BrushNarrower);
-        assert_eq!(app.brush_width(), BrushWidth::Six);
+        assert_eq!(app.brush_width(), BrushWidth::Eight);
         app.apply(Action::BrushNarrower);
         assert_eq!(app.brush_width(), BrushWidth::Two);
         assert_eq!((app.brush_rect().left, app.brush_rect().right), (2, 3));
@@ -6043,17 +5814,17 @@ mod tests {
         assert_eq!(app.brush_width(), BrushWidth::Two);
         assert_eq!((app.brush_rect().left, app.brush_rect().right), (2, 3));
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Ten);
+        assert_eq!(app.brush_width(), BrushWidth::Twelve);
         assert_eq!(
             (app.brush_rect().left, app.brush_rect().right),
-            (0, 9),
+            (0, 11),
             "the whole cell including its offset"
         );
         app.apply(Action::BrushWider);
         assert_eq!(app.brush_width(), BrushWidth::Full);
         assert_eq!(
             (app.brush_rect().left, app.brush_rect().right),
-            (0, 19),
+            (0, 23),
             "the whole row"
         );
     }
@@ -6096,12 +5867,14 @@ mod tests {
         app.apply(Action::MoveRight);
         assert_eq!(app.cursor(), (0, 0, 4));
         app.apply(Action::MoveRight);
+        assert_eq!(app.cursor(), (0, 0, 6));
+        app.apply(Action::MoveRight);
         assert_eq!(app.cursor(), (0, 1, 0), "the byte step crosses tracks");
         app.apply(Action::MoveLeft);
-        assert_eq!(app.cursor(), (0, 0, 4));
+        assert_eq!(app.cursor(), (0, 0, 6));
 
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Six);
+        assert_eq!(app.brush_width(), BrushWidth::Eight);
         app.nibble = 0;
         app.track = 0;
         app.apply(Action::MoveRight);
@@ -6120,106 +5893,46 @@ mod tests {
 
     #[test]
     fn documented_horizontal_selection_examples() {
-        // First nibble of AA (column 0).
+        let rect = |left: usize, right: usize| Rect {
+            top: 0,
+            bottom: 0,
+            left,
+            right,
+        };
+        // First nibble of AA (column 0): bytes grow by two, then whole cells.
         let mut app = app_with(4, 2);
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 1
-            }
-        );
+        assert_eq!(bounds(&app), rect(0, 1));
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 3
-            }
-        );
+        assert_eq!(bounds(&app), rect(0, 3));
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 5
-            }
-        );
+        assert_eq!(bounds(&app), rect(0, 5));
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 11
-            }
-        );
+        assert_eq!(bounds(&app), rect(0, 7));
+        app.apply(Action::SelectRight);
+        assert_eq!(bounds(&app), rect(0, 15), "the next whole cell");
 
         // First nibble of BB (column 2).
         let mut app = app_with(4, 2);
         app.nibble = 2;
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 2,
-                right: 3
-            }
-        );
+        assert_eq!(bounds(&app), rect(2, 3));
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 2,
-                right: 5
-            }
-        );
+        assert_eq!(bounds(&app), rect(2, 5));
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 11
-            }
-        );
+        assert_eq!(bounds(&app), rect(2, 7));
+        app.apply(Action::SelectRight);
+        assert_eq!(bounds(&app), rect(0, 15));
 
         // Second nibble of BB (column 3).
         let mut app = app_with(4, 2);
         app.nibble = 3;
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 2,
-                right: 5
-            }
-        );
+        assert_eq!(bounds(&app), rect(2, 5));
         app.apply(Action::SelectRight);
-        assert_eq!(
-            bounds(&app),
-            Rect {
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 11
-            }
-        );
+        assert_eq!(bounds(&app), rect(2, 7));
+        app.apply(Action::SelectRight);
+        assert_eq!(bounds(&app), rect(0, 15));
     }
 
     #[test]
@@ -6342,7 +6055,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         // A one-nibble brush on the first nibble of the data byte acts on the
         // whole `3C` byte.
         app.nibble = 2;
@@ -6378,43 +6091,16 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.nibble = 2;
         app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), note(0, 100));
+        assert_eq!(
+            slot_event(&app, 0, 0),
+            Some(MacroCall::new(0x00, 0x00, 60, 100))
+        );
         // Undo restores the original event.
         app.apply(Action::Undo);
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-    }
-
-    #[test]
-    fn clearing_the_status_byte_empties_the_cell() {
-        let mut app = app_with(4, 2);
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(0, 0, note(60, 100));
-        app.nibble = 0;
-        app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), Event::Empty);
-    }
-
-    #[test]
-    fn byte_precise_operations_reject_non_inline_events() {
-        let mut app = app_with(4, 2);
-        let sysex = Event::SysEx(vec![0x01, 0x02]);
-        app.project
-            .composition
-            .pattern_mut(PatternId(0))
-            .unwrap()
-            .set_event(0, 0, sysex.clone());
-        app.apply(Action::ClearBlock);
-        assert!(app.message().unwrap().is_error);
-        assert_eq!(slot_event(&app, 0, 0), sysex);
-        app.apply(Action::Cut);
-        assert!(app.message().unwrap().is_error);
-        assert_eq!(slot_event(&app, 0, 0), sysex);
     }
 
     #[test]
@@ -6424,8 +6110,8 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(2, 0, note(60, 100));
-        // Copy an empty cell with a six-nibble brush.
+            .set_call(2, 0, note(60, 100));
+        // Copy an empty cell with an eight-nibble brush.
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Copy);
@@ -6433,7 +6119,7 @@ mod tests {
         app.apply(Action::Paste);
         assert_eq!(
             slot_event(&app, 2, 0),
-            Event::Empty,
+            Some(MacroCall::new(0x00, 0x00, 0x00, 0x00)),
             "in-rectangle blanks paste as explicit zeroes"
         );
     }
@@ -6447,7 +6133,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Copy);
@@ -6465,10 +6151,10 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         set_offset(&mut app, 0, 0, 3);
         app.apply(Action::ToggleOffsets);
-        app.brush_width = BrushWidth::Ten;
+        app.brush_width = BrushWidth::Twelve;
         app.apply(Action::Copy);
         app.apply(Action::ToggleOffsets);
         app.row = 2;
@@ -6485,17 +6171,20 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Copy);
         app.brush_width = BrushWidth::One;
-        // A one-byte selection at row 2 clips the six-nibble clipboard to the
-        // status byte only.
+        // A one-byte selection at row 2 clips the eight-nibble clipboard to the
+        // first byte only.
         app.row = 2;
         app.apply(Action::SelectRight);
         app.apply(Action::Paste);
-        assert_eq!(slot_event(&app, 2, 0), note(0, 0));
+        assert_eq!(
+            slot_event(&app, 2, 0),
+            Some(MacroCall::new(0x00, 0x00, 0x00, 0x00))
+        );
         assert!(app.selection().is_none(), "paste clears the selection");
         assert_eq!(slot_event(&app, 0, 0), note(60, 100), "source unchanged");
     }
@@ -6507,7 +6196,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::Copy);
         assert!(app.selection().is_some(), "copy preserves the selection");
@@ -6522,12 +6211,12 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 1, note(62, 100));
+            .set_call(0, 1, note(62, 100));
         // A one-byte selection at the first track still shifts the whole cell.
         app.apply(Action::SelectRight);
         app.apply(Action::InsertBlock);
@@ -6536,7 +6225,7 @@ mod tests {
         let expanded = bounds(&app);
         assert_eq!(
             (expanded.left, expanded.right),
-            (0, 5),
+            (0, 7),
             "the visible selection expands to the whole cell"
         );
         assert!(
@@ -6560,13 +6249,13 @@ mod tests {
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::SelectRight);
-        assert_eq!(bounds(&app).right, 5, "six nibbles is one cell");
+        assert_eq!(bounds(&app).right, 7, "eight nibbles is one cell");
 
         let mut app = app_with(4, 2);
         app.apply(Action::ToggleOffsets);
-        app.brush_width = BrushWidth::Ten;
+        app.brush_width = BrushWidth::Twelve;
         app.apply(Action::SelectRight);
-        assert_eq!(bounds(&app).right, 9, "ten nibbles includes the offset");
+        assert_eq!(bounds(&app).right, 11, "twelve nibbles includes the offset");
 
         let mut app = app_with(8, 2);
         app.apply(Action::SelectDown);
@@ -6587,15 +6276,15 @@ mod tests {
         // The brush and the cell-wide selection both cover the anchor's
         // whole cell; the cursor follows the head.
         let selection = app.selection().expect("selection");
-        assert_eq!(selection.anchor, (0, 8));
-        assert_eq!(app.cursor(), (0, 1, 5), "the cursor follows the head");
+        assert_eq!(selection.anchor, (0, 10));
+        assert_eq!(app.cursor(), (0, 1, 7), "the cursor follows the head");
         assert_eq!(
             app.brush_rect(),
             Rect {
                 top: 0,
                 bottom: 0,
-                left: 6,
-                right: 11
+                left: 8,
+                right: 15
             }
         );
         assert_eq!(
@@ -6603,8 +6292,8 @@ mod tests {
             Rect {
                 top: 0,
                 bottom: 0,
-                left: 6,
-                right: 11
+                left: 8,
+                right: 15
             }
         );
     }
@@ -6617,22 +6306,22 @@ mod tests {
         app.nibble = 2;
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Six);
+        assert_eq!(app.brush_width(), BrushWidth::Eight);
 
         app.apply(Action::SelectLeft);
         assert_eq!(
             (bounds(&app).left, bounds(&app).right),
-            (6, 11),
+            (8, 15),
             "the first Shift+Left selects the whole anchor cell"
         );
         app.apply(Action::SelectLeft);
         assert_eq!(
             (bounds(&app).left, bounds(&app).right),
-            (0, 11),
+            (0, 15),
             "the next Shift+Left extends by one whole cell, not a byte"
         );
         app.apply(Action::SelectLeft);
-        assert_eq!((bounds(&app).left, bounds(&app).right), (0, 11));
+        assert_eq!((bounds(&app).left, bounds(&app).right), (0, 15));
 
         let mut app = app_with(8, 4);
         app.track = 1;
@@ -6640,17 +6329,17 @@ mod tests {
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::SelectRight);
-        assert_eq!((bounds(&app).left, bounds(&app).right), (6, 11));
+        assert_eq!((bounds(&app).left, bounds(&app).right), (8, 15));
         app.apply(Action::SelectRight);
         assert_eq!(
             (bounds(&app).left, bounds(&app).right),
-            (6, 17),
+            (8, 23),
             "Shift+Right extends by one whole cell"
         );
         app.apply(Action::SelectLeft);
         assert_eq!(
             (bounds(&app).left, bounds(&app).right),
-            (6, 11),
+            (8, 15),
             "reversing shrinks by a whole cell, not a byte"
         );
 
@@ -6661,13 +6350,13 @@ mod tests {
         app.nibble = 2;
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
-        assert_eq!(app.brush_width(), BrushWidth::Ten);
+        assert_eq!(app.brush_width(), BrushWidth::Twelve);
         app.apply(Action::SelectLeft);
-        assert_eq!((bounds(&app).left, bounds(&app).right), (10, 19));
+        assert_eq!((bounds(&app).left, bounds(&app).right), (12, 23));
         app.apply(Action::SelectLeft);
         assert_eq!(
             (bounds(&app).left, bounds(&app).right),
-            (0, 19),
+            (0, 23),
             "Shift+Left with offsets visible extends whole offset cells"
         );
     }
@@ -6679,22 +6368,22 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(1, 0, note(60, 100));
+            .set_call(1, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::BackspaceBlock);
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-        assert_eq!((bounds(&app).left, bounds(&app).right), (0, 5));
+        assert_eq!((bounds(&app).left, bounds(&app).right), (0, 7));
 
         let mut app = app_with(4, 2);
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(1, 0, note(60, 100));
+            .set_call(1, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::DeleteBlock);
         assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-        assert_eq!((bounds(&app).left, bounds(&app).right), (0, 5));
+        assert_eq!((bounds(&app).left, bounds(&app).right), (0, 7));
     }
 
     #[test]
@@ -6704,10 +6393,13 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.nibble = 2;
         app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), note(0, 100));
+        assert_eq!(
+            slot_event(&app, 0, 0),
+            Some(MacroCall::new(0x00, 0x00, 60, 100))
+        );
         let bytes = mtrak_midi_io::smf::save_project(&app.project, None).unwrap();
         let loaded = mtrak_midi_io::smf::load(&bytes).unwrap();
         assert_eq!(
@@ -6719,7 +6411,7 @@ mod tests {
                 .slot(0, 0)
                 .unwrap()
                 .event,
-            note(0, 100),
+            Some(MacroCall::new(0x00, 0x00, 60, 100)),
             "partial operations remain canonical through save/load"
         );
     }
@@ -6731,10 +6423,13 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.nibble = 2;
         app.apply(Action::Cut);
-        assert_eq!(slot_event(&app, 0, 0), note(0, 100));
+        assert_eq!(
+            slot_event(&app, 0, 0),
+            Some(MacroCall::new(0x00, 0x00, 60, 100))
+        );
         assert!(!app.clipboard.is_empty());
         assert!(app.selection().is_none());
 
@@ -6744,7 +6439,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_event(0, 0, note(60, 100));
+            .set_call(0, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::ClearBlock);
         assert!(app.selection().is_none());
@@ -6758,12 +6453,12 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(1, 0, note(60, 100));
+                .set_call(1, 0, note(60, 100));
             app.project
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_event(1, 1, note(62, 100));
+                .set_call(1, 1, note(62, 100));
             // A two-nibble brush only covers part of track 0's cell.
             app.apply(Action::BrushWider);
             app.apply(action);
@@ -7046,6 +6741,98 @@ mod tests {
         );
         assert!(first.exists());
         assert!(!canonical_dir.join("sub").join("first.mid").exists());
+    }
+
+    struct FakeSource {
+        result: DisplayResult,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<DisplayCtx>>>,
+    }
+
+    impl FakeSource {
+        fn new(result: DisplayResult) -> Self {
+            FakeSource {
+                result,
+                seen: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl MacroSource for FakeSource {
+        fn factory(&self) -> Option<Box<dyn MacroFactory>> {
+            None
+        }
+
+        fn reload(
+            &mut self,
+            _modules: &BTreeMap<u8, String>,
+        ) -> Result<Vec<ProjectCommand>, String> {
+            Ok(Vec::new())
+        }
+
+        fn display(&self, _call: MacroCall, ctx: DisplayCtx) -> DisplayResult {
+            self.seen.borrow_mut().push(ctx);
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn display_results_fill_the_six_cell_argument_field() {
+        let mut app = app_with(4, 1);
+        app.project
+            .composition
+            .pattern_mut(PatternId(0))
+            .unwrap()
+            .set_call(0, 0, Some(MacroCall::new(0x41, 0x12, 0x34, 0x56)));
+        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Text(
+            "ABCDEF".to_string(),
+        ))));
+        assert_eq!(app.cell_display(0, 0), "41ABCDEF");
+        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Text(
+            "AB".to_string(),
+        ))));
+        assert_eq!(app.cell_display(0, 0), "41AB····");
+    }
+
+    #[test]
+    fn invalid_and_missing_displays_are_handled() {
+        let mut app = app_with(4, 1);
+        app.project
+            .composition
+            .pattern_mut(PatternId(0))
+            .unwrap()
+            .set_call(0, 0, Some(MacroCall::new(0x41, 0x12, 0x34, 0x56)));
+        // Too wide: three fire markers occupy exactly six cells.
+        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Text(
+            "ABCDEFG".to_string(),
+        ))));
+        assert_eq!(app.cell_display(0, 0), "41🔥🔥🔥");
+        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Error)));
+        assert_eq!(app.cell_display(0, 0), "41🔥🔥🔥");
+        // No display falls back to the raw argument bytes.
+        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::NoDisplay)));
+        assert_eq!(app.cell_display(0, 0), "41123456");
+    }
+
+    #[test]
+    fn display_receives_the_slot_context() {
+        let mut app = app_with(4, 2);
+        app.project
+            .composition
+            .pattern_mut(PatternId(0))
+            .unwrap()
+            .set_call(1, 1, Some(MacroCall::new(0x41, 0, 0, 0)));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        app.set_macro_source(Box::new(FakeSource {
+            result: DisplayResult::NoDisplay,
+            seen: seen.clone(),
+        }));
+        app.cell_display(1, 1);
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].track, 1);
+        // Row 1 with TPB 24 and LPB 4 is six ticks in.
+        assert_eq!(seen[0].tick, 6);
+        assert_eq!(seen[0].seed, app.project.composition.seed());
     }
 
     fn fs_create(path: &std::path::Path) {

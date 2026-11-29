@@ -1,16 +1,17 @@
 //! Temporary nibble edit buffers for the pattern grid.
 //!
-//! A cell being edited holds a six-nibble event buffer and, when offsets are
-//! visible, a four-nibble offset buffer. The buffers are the source of truth
-//! while they contain blanks or an intermediate value that cannot yet be
-//! represented as a valid event; conversion to a typed event is attempted after
-//! every keystroke, and blanks are zero-filled when the user leaves the cell.
+//! A cell being edited holds an eight-nibble macro-call buffer and, when
+//! offsets are visible, a four-nibble offset buffer. The buffers are the source
+//! of truth while they contain blanks; conversion to a four-byte macro call is
+//! attempted after every keystroke, and blanks are zero-filled when the user
+//! leaves the cell. The grid performs no status/type validation: any four-byte
+//! call is a valid slot value.
 
 use mtrak_core::composition::Slot;
-use mtrak_core::event::{ChannelKind, ChannelMessage, Event, MacroCall};
+use mtrak_core::event::MacroCall;
 
-/// Number of event nibbles in one inline cell.
-pub const EVENT_NIBBLES: usize = 6;
+/// Number of event nibbles in one cell: four macro-call bytes.
+pub const EVENT_NIBBLES: usize = 8;
 /// Number of offset nibbles when offsets are visible.
 pub const OFFSET_NIBBLES: usize = 4;
 
@@ -21,7 +22,7 @@ pub struct CellEdit {
     pub row: usize,
     /// The track being edited.
     pub track: usize,
-    /// Event nibbles (`None` = blank).
+    /// Macro-call nibbles (`None` = blank).
     pub event: [Option<u8>; EVENT_NIBBLES],
     /// Offset nibbles (`None` = blank).
     pub offset: [Option<u8>; OFFSET_NIBBLES],
@@ -44,10 +45,10 @@ impl CellEdit {
         }
     }
 
-    /// A buffer populated from a slot, or blank for a complex/empty event.
+    /// A buffer populated from a slot, or blank for an empty slot.
     pub fn from_slot(row: usize, track: usize, slot: &Slot, offset_visible: bool) -> Self {
         let mut edit = CellEdit::blank(row, track, offset_visible);
-        edit.event = event_nibbles(&slot.event);
+        edit.event = call_nibbles(slot.event);
         let offset = slot.offset;
         for (i, nibble) in edit.offset.iter_mut().enumerate() {
             let shift = (OFFSET_NIBBLES - 1 - i) * 4;
@@ -65,7 +66,7 @@ impl CellEdit {
         }
     }
 
-    /// The value of event byte `index`, if both nibbles are present.
+    /// The value of macro-call byte `index`, if both nibbles are present.
     pub fn event_byte(&self, index: usize) -> Option<u8> {
         let hi = self.event.get(index * 2).copied().flatten()?;
         let lo = self.event.get(index * 2 + 1).copied().flatten()?;
@@ -93,57 +94,34 @@ impl CellEdit {
         }
     }
 
-    /// Whether every event nibble is blank.
+    /// Whether every macro-call nibble is blank.
     pub fn event_is_blank(&self) -> bool {
         self.event.iter().all(Option::is_none)
     }
 
-    /// Converts the buffer to a typed event when it is complete and valid.
+    /// Converts the buffer to a macro call when all four bytes are present.
     ///
-    /// Incomplete input, reserved macro IDs, and non-inline status forms return
-    /// `None`; the caller keeps the buffer rather than corrupting the slot.
-    pub fn try_event(&self) -> Option<Event> {
+    /// Incomplete input returns `None`; the caller keeps the buffer.
+    pub fn try_call(&self) -> Option<MacroCall> {
+        let mut bytes = [0u8; 4];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = self.event_byte(index)?;
+        }
+        Some(MacroCall::from_bytes(bytes))
+    }
+
+    /// The macro call committed when the user leaves the cell.
+    ///
+    /// A blank buffer clears the slot; otherwise blanks are zero-filled.
+    pub fn finalize_call(&self) -> Option<MacroCall> {
         if self.event_is_blank() {
             return None;
         }
-        let status = self.event_byte(0)?;
-        if status < 0x80 {
-            let arg1 = self.event_byte(1)?;
-            let arg2 = self.event_byte(2)?;
-            if status == 0 {
-                return None;
-            }
-            return Some(Event::Macro(MacroCall::new(status, arg1, arg2)));
-        }
-        let kind = ChannelKind::from_status_nibble(status >> 4)?;
-        let data1 = self.event_byte(1)?;
-        if kind.data_len() == 1 {
-            return Some(Event::Channel(ChannelMessage {
-                kind,
-                channel: Some(status & 0x0F),
-                data1: Some(data1),
-                data2: None,
-            }));
-        }
-        let data2 = self.event_byte(2)?;
-        Some(Event::Channel(ChannelMessage {
-            kind,
-            channel: Some(status & 0x0F),
-            data1: Some(data1),
-            data2: Some(data2),
-        }))
-    }
-
-    /// The event committed when the user leaves the cell.
-    ///
-    /// Blanks are zero-filled; a normalized value that is not valid (for
-    /// example reserved macro `00`) clears the slot instead.
-    pub fn finalize_event(&self) -> Event {
         let mut filled = self.clone();
         for nibble in filled.event.iter_mut() {
             *nibble = Some(nibble.unwrap_or(0));
         }
-        filled.try_event().unwrap_or(Event::Empty)
+        filled.try_call()
     }
 
     /// The offset value if every nibble is present and the value is in range.
@@ -165,7 +143,7 @@ impl CellEdit {
         value.min(max.saturating_sub(1))
     }
 
-    /// Renders the event nibbles, using `·` for blanks.
+    /// Renders the macro-call nibbles, using `·` for blanks.
     pub fn event_text(&self) -> String {
         self.event
             .iter()
@@ -182,28 +160,15 @@ impl CellEdit {
     }
 }
 
-/// Extracts the six inline nibbles from an event, blank for complex events.
-pub fn event_nibbles(event: &Event) -> [Option<u8>; EVENT_NIBBLES] {
+/// Extracts the eight nibbles of a macro call, blank for an empty slot.
+pub fn call_nibbles(call: Option<MacroCall>) -> [Option<u8>; EVENT_NIBBLES] {
     let mut out = [None; EVENT_NIBBLES];
-    let bytes: Vec<Option<u8>> = match event {
-        Event::Channel(message) => {
-            let status = message
-                .channel
-                .map(|channel| (message.kind.status_nibble() << 4) | (channel & 0x0F));
-            let mut bytes = vec![status, message.data1];
-            if message.kind.data_len() == 2 {
-                bytes.push(message.data2);
-            }
-            bytes
-        }
-        Event::Macro(call) => vec![Some(call.id), Some(call.arg1), Some(call.arg2)],
-        _ => return out,
+    let Some(call) = call else {
+        return out;
     };
-    for (index, byte) in bytes.iter().enumerate() {
-        if let Some(byte) = byte {
-            out[index * 2] = Some(byte >> 4);
-            out[index * 2 + 1] = Some(byte & 0x0F);
-        }
+    for (index, byte) in call.bytes().iter().enumerate() {
+        out[index * 2] = Some(byte >> 4);
+        out[index * 2 + 1] = Some(byte & 0x0F);
     }
     out
 }
@@ -220,96 +185,72 @@ fn nibble_char(nibble: Option<u8>) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mtrak_core::event::MacroCall;
 
-    fn note() -> Event {
-        Event::Channel(ChannelMessage::with_data(
-            ChannelKind::NoteOn,
-            0,
-            60,
-            Some(100),
-        ))
+    fn note_call() -> MacroCall {
+        MacroCall::new(0x00, 0x90, 60, 100)
     }
 
     #[test]
-    fn existing_inline_events_populate_the_buffer() {
+    fn existing_calls_populate_the_buffer() {
         let slot = Slot {
-            event: note(),
+            event: Some(note_call()),
             offset: 0x12,
         };
         let edit = CellEdit::from_slot(0, 0, &slot, true);
-        assert_eq!(edit.event_text(), "903C64");
+        assert_eq!(edit.event_text(), "00903C64");
         assert_eq!(edit.offset_text(), "0012");
-        assert_eq!(edit.try_event(), Some(note()));
+        assert_eq!(edit.try_call(), Some(note_call()));
         assert_eq!(edit.try_offset(24), Some(0x12));
-    }
-
-    #[test]
-    fn one_data_byte_events_leave_the_last_nibbles_blank() {
-        let program = Event::Channel(ChannelMessage::with_data(
-            ChannelKind::ProgramChange,
-            0,
-            5,
-            None,
-        ));
-        let edit = CellEdit::from_slot(
-            0,
-            0,
-            &Slot {
-                event: program.clone(),
-                offset: 0,
-            },
-            false,
-        );
-        assert_eq!(edit.event_text(), "C005··");
-        assert_eq!(edit.try_event(), Some(program));
     }
 
     #[test]
     fn empty_buffers_begin_blank_and_finalize_to_empty() {
         let mut edit = CellEdit::blank(0, 0, false);
         assert!(edit.event_is_blank());
-        assert_eq!(edit.try_event(), None);
-        assert_eq!(edit.finalize_event(), Event::Empty);
-        // Typing a valid channel message commits it.
-        for (i, nibble) in [9, 0, 3, 0xC, 6, 4].into_iter().enumerate() {
+        assert_eq!(edit.try_call(), None);
+        assert_eq!(edit.finalize_call(), None);
+        // Typing a complete call commits it.
+        for (i, nibble) in [0, 0, 9, 0, 3, 0xC, 6, 4].into_iter().enumerate() {
             edit.set_nibble(i, nibble);
         }
-        assert_eq!(edit.try_event(), Some(note()));
+        assert_eq!(edit.try_call(), Some(note_call()));
+    }
+
+    #[test]
+    fn incomplete_input_is_zero_filled_on_commit() {
+        let mut edit = CellEdit::blank(0, 0, false);
+        // Only the macro ID is typed: the arguments commit as zero.
+        edit.set_nibble(0, 4);
+        edit.set_nibble(1, 1);
+        assert_eq!(edit.try_call(), None);
+        assert_eq!(edit.finalize_call(), Some(MacroCall::new(0x41, 0, 0, 0)));
     }
 
     #[test]
     fn clearing_a_nibble_blanks_it() {
         let mut edit = CellEdit::blank(0, 0, true);
         edit.set_nibble(0, 9);
-        edit.set_nibble(6, 7);
+        edit.set_nibble(8, 7);
         edit.clear_nibble(0);
-        edit.clear_nibble(6);
-        assert_eq!(edit.event_text(), "······");
+        edit.clear_nibble(8);
+        assert_eq!(edit.event_text(), "········");
         assert_eq!(edit.offset_text(), "····");
         // Out-of-range indices are ignored.
-        edit.clear_nibble(10);
+        edit.clear_nibble(12);
     }
 
     #[test]
-    fn reserved_macro_zero_is_normalized_away() {
+    fn any_four_byte_call_is_accepted() {
         let mut edit = CellEdit::blank(0, 0, false);
-        for i in 0..6 {
-            edit.set_nibble(i, 0);
-        }
-        assert_eq!(edit.try_event(), None);
-        assert_eq!(edit.finalize_event(), Event::Empty);
-    }
-
-    #[test]
-    fn macros_are_exactly_three_low_bytes() {
-        let mut edit = CellEdit::blank(0, 0, false);
-        for (i, nibble) in [4, 1, 0, 5, 0, 6].into_iter().enumerate() {
+        for (i, nibble) in [0x8, 0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6]
+            .into_iter()
+            .enumerate()
+        {
             edit.set_nibble(i, nibble);
         }
         assert_eq!(
-            edit.try_event(),
-            Some(Event::Macro(MacroCall::new(0x41, 0x05, 0x06)))
+            edit.try_call(),
+            Some(MacroCall::new(0x80, 0x12, 0x34, 0x56))
         );
     }
 
@@ -325,35 +266,5 @@ mod tests {
         edit.set_nibble(EVENT_NIBBLES + 3, 0x8);
         assert_eq!(edit.try_offset(24), None, "out of range stays buffered");
         assert_eq!(edit.finalize_offset(24), 23, "clamped to the last tick");
-    }
-
-    #[test]
-    fn status_byte_switch_activates_preserved_nibbles() {
-        // Start as program change, leaving the last two nibbles as data for a
-        // later status change within the same session.
-        let mut edit = CellEdit::blank(0, 0, false);
-        for (i, nibble) in [0xC, 0, 0, 5, 0, 7].into_iter().enumerate() {
-            edit.set_nibble(i, nibble);
-        }
-        assert_eq!(
-            edit.try_event(),
-            Some(Event::Channel(ChannelMessage::with_data(
-                ChannelKind::ProgramChange,
-                0,
-                5,
-                None
-            )))
-        );
-        // Switch to a two-data-byte status; the preserved nibbles become data2.
-        edit.set_nibble(0, 0x9);
-        assert_eq!(
-            edit.try_event(),
-            Some(Event::Channel(ChannelMessage::with_data(
-                ChannelKind::NoteOn,
-                0,
-                5,
-                Some(7)
-            )))
-        );
     }
 }

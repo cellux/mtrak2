@@ -216,8 +216,6 @@ pub enum Action {
     Redo,
     /// Save the project.
     Save,
-    /// Open the full event editor on the current slot.
-    OpenEventEditor,
 }
 
 /// Maps a key to its action, if any (see `PLAN.md` §2.10).
@@ -278,9 +276,6 @@ pub fn lookup(key: Key) -> Option<Action> {
         (Char('z'), true, _) => A::Undo,
         (Char('y'), true, _) => A::Redo,
         (Char('s'), true, _) => A::Save,
-        // Ctrl-Enter is indistinguishable from Enter in many terminals, so it
-        // deliberately keeps the plain-Enter behavior.
-        (Enter, _, _) => A::OpenEventEditor,
         (Function(1), false, _) => A::HelpScreen,
         (Function(2), false, _) => A::FileBrowserScreen,
         (Function(3), false, _) => A::PatternScreen,
@@ -351,12 +346,7 @@ mod tests {
         assert_eq!(lookup(Key::ctrl(Code::Char('z'))), Some(Action::Undo));
         assert_eq!(lookup(Key::ctrl(Code::Char('y'))), Some(Action::Redo));
         assert_eq!(lookup(Key::ctrl(Code::Char('s'))), Some(Action::Save));
-        assert_eq!(lookup(Key::new(Code::Enter)), Some(Action::OpenEventEditor));
-        assert_eq!(
-            lookup(Key::ctrl(Code::Enter)),
-            Some(Action::OpenEventEditor),
-            "Ctrl-Enter is not a supported binding"
-        );
+        assert_eq!(lookup(Key::new(Code::Enter)), None, "event editor removed");
         assert_eq!(lookup(Key::alt(Code::Enter)), Some(Action::OpenChooser));
         assert_eq!(
             lookup(Key::new(Code::Function(1))),

@@ -10,7 +10,7 @@ use mtrak_core::settings::Scale;
 use mtrak_engine::fennel::FennelCompiler;
 use mtrak_tui::App;
 
-use crate::events::event_from_lua;
+use crate::events::call_from_lua;
 
 /// The curated standard-library globals shared with macro code.
 pub(crate) const SAFE_GLOBALS: &[&str] = &[
@@ -266,7 +266,7 @@ fn install_patterns<'scope, 'env>(
                 mlua::Error::RuntimeError(format!("slot {row}:{track} is outside pattern {id:02X}"))
             })?;
             let table = lua.create_table()?;
-            table.set("event", crate::events::event_to_lua(lua, &slot.event)?)?;
+            table.set("event", crate::events::call_to_lua(lua, slot.event)?)?;
             table.set("offset", slot.offset)?;
             Ok(table)
         })?,
@@ -283,7 +283,7 @@ fn install_patterns<'scope, 'env>(
                     Some(value) => Some(value_to_u32(value, "offset")?),
                     None => None,
                 };
-                let event = event_from_lua(event)?;
+                let event = call_from_lua(event)?;
                 let mut app = app.borrow_mut();
                 let pattern = app
                     .repl_project_mut()
@@ -297,8 +297,12 @@ fn install_patterns<'scope, 'env>(
                         "slot {row}:{track} is outside pattern {id:02X}"
                     ))
                 })?;
+                slot.offset = if event.is_none() {
+                    0
+                } else {
+                    offset.unwrap_or(0)
+                };
                 slot.event = event;
-                slot.offset = offset.unwrap_or(0);
                 app.repl_after_pattern_change();
                 Ok(())
             },
@@ -337,7 +341,7 @@ fn install_patterns<'scope, 'env>(
                 entry.set("row", row)?;
                 entry.set("track", track)?;
                 entry.set("offset", slot.offset)?;
-                entry.set("event", crate::events::event_to_lua(lua, &slot.event)?)?;
+                entry.set("event", crate::events::call_to_lua(lua, slot.event)?)?;
                 events.set(index, entry)?;
             }
             Ok(events)
@@ -358,7 +362,7 @@ fn install_patterns<'scope, 'env>(
                     mlua::Error::RuntimeError("each entry needs a track".to_string())
                 })?;
                 let offset = table_u32(&entry, "offset")?.unwrap_or(0);
-                let event = event_from_lua(entry.get("event")?)?;
+                let event = call_from_lua(entry.get("event")?)?;
                 updates.push((row, track, event, offset));
             }
             let mut app = app.borrow_mut();
@@ -378,8 +382,8 @@ fn install_patterns<'scope, 'env>(
                             "slot {row}:{track} is outside pattern {id:02X}"
                         ))
                     })?;
+                    slot.offset = if event.is_none() { 0 } else { offset };
                     slot.event = event;
-                    slot.offset = offset;
                 }
                 *pattern = candidate;
             }
@@ -490,7 +494,7 @@ fn value_to_source_string(value: Value) -> mlua::Result<String> {
 }
 
 /// Rejects IDs that are read-only. The setup module `00` and user modules
-/// `40`–`7F` are writable; built-ins `01`–`3F` are not.
+/// `40`–`FF` are writable; built-ins `01`–`3F` are not.
 fn ensure_writable_module(id: u8) -> mlua::Result<()> {
     if (0x01..=0x3F).contains(&id) {
         return Err(mlua::Error::RuntimeError(format!(
@@ -536,7 +540,7 @@ fn install_macros<'scope, 'env>(
                     "module {id:02X} already exists"
                 )));
             }
-            if !(0x40..=0x7F).contains(&id) {
+            if !(0x40..=0xFF).contains(&id) {
                 return Err(mlua::Error::RuntimeError(format!(
                     "module {id:02X} is not a user module ID"
                 )));

@@ -298,7 +298,7 @@ pub fn ingest_message(message: &InputMessage) -> Option<Event> {
 mod tests {
     use super::*;
     use mtrak_core::composition::{Composition, PatternId};
-    use mtrak_core::event::{ChannelKind, ChannelMessage, MetaEvent};
+    use mtrak_core::event::{ChannelKind, ChannelMessage, MacroCall};
     use mtrak_engine::scheduler::Engine;
 
     #[test]
@@ -327,18 +327,8 @@ mod tests {
         {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(2).unwrap();
-            pattern.set_event(
-                0,
-                0,
-                Event::Channel(ChannelMessage::with_data(
-                    ChannelKind::NoteOn,
-                    0,
-                    60,
-                    Some(100),
-                )),
-            );
-            // Meta-events have no live representation and must be skipped.
-            pattern.set_event(1, 0, Event::Meta(MetaEvent::Tempo(500_000)));
+            // A module-`00` call emits the note through the MIDI bridge.
+            pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0x90, 60, 100)));
         }
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));

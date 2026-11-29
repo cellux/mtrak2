@@ -3,7 +3,7 @@
 //! Pattern IDs are stable slots (`00`–`FF`): deleting a pattern leaves its ID
 //! unused rather than renumbering the others (decision D-006).
 
-use crate::event::Event;
+use crate::event::MacroCall;
 use crate::settings::{ScaleRegistry, Settings};
 use crate::timing::{self, Bpm, Ticks, TimingError};
 
@@ -45,11 +45,12 @@ impl From<u8> for PatternId {
     }
 }
 
-/// One event cell: a typed event plus an optional intra-row tick offset.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+/// One pattern cell: an optional four-byte macro call plus an optional
+/// intra-row tick offset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Slot {
-    /// The event stored in this cell.
-    pub event: Event,
+    /// The macro call stored in this cell, or `None` when the slot is empty.
+    pub event: Option<MacroCall>,
     /// Global-tick offset within the owning row (0 = exactly on the row).
     pub offset: u32,
 }
@@ -60,9 +61,9 @@ impl Slot {
         Slot::default()
     }
 
-    /// Whether the slot holds no event (its offset is then meaningless).
+    /// Whether the slot holds no macro call (its offset is then meaningless).
     pub fn is_empty(&self) -> bool {
-        self.event.is_empty()
+        self.event.is_none()
     }
 }
 
@@ -142,12 +143,13 @@ impl Pattern {
         self.rows.get_mut(row).and_then(|r| r.get_mut(track))
     }
 
-    /// Sets the event of a slot, returning whether the coordinates were valid.
-    pub fn set_event(&mut self, row: usize, track: usize, event: Event) -> bool {
+    /// Sets the macro call of a slot, returning whether the coordinates were
+    /// valid. Passing `None` clears the slot and its offset.
+    pub fn set_call(&mut self, row: usize, track: usize, call: Option<MacroCall>) -> bool {
         match self.slot_mut(row, track) {
             Some(slot) => {
-                slot.event = event;
-                if slot.event.is_empty() {
+                slot.event = call;
+                if slot.event.is_none() {
                     slot.offset = 0;
                 }
                 true
@@ -554,7 +556,7 @@ pub const DEFAULT_TPB: u32 = 24;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::ChannelKind;
+    use crate::event::MacroCall;
 
     #[test]
     fn new_project_matches_spec_defaults() {
@@ -588,16 +590,7 @@ mod tests {
     #[test]
     fn resizing_preserves_content_and_appends_at_the_end() {
         let mut pattern = Pattern::new(PatternId(0), 4, 2, 2);
-        pattern.set_event(
-            0,
-            0,
-            Event::Channel(crate::event::ChannelMessage::with_data(
-                ChannelKind::NoteOn,
-                0,
-                60,
-                Some(100),
-            )),
-        );
+        pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0x90, 60, 100)));
         pattern.resize_rows(4).unwrap();
         assert_eq!(pattern.row_count(), 4);
         assert!(!pattern.slot(0, 0).unwrap().is_empty());

@@ -44,6 +44,8 @@ const API_GLOBALS: &[&str] = &[
     "emit",
     "emit-sysex",
     "emit-meta",
+    "emit-escape",
+    "emit-wire",
     "trigger",
     "stop-track",
     "get-setting",

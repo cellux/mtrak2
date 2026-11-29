@@ -357,7 +357,7 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
     let lpb = pattern.lpb() as usize;
     let offsets = app.offsets_visible();
     let npc = app.nibbles_per_cell();
-    let cell_w = if offsets { 12 } else { 7 };
+    let cell_w = if offsets { 14 } else { 9 };
     // Row number, play marker, and the separating space.
     let label_w = 6usize;
     let visible_tracks = (((inner.width as usize).saturating_sub(label_w)) / cell_w)
@@ -375,7 +375,7 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
     let selection = app.selection_bounds();
     let brush = app.brush_rect();
     let note_mode = matches!(app.mode(), Mode::Play | Mode::Rec);
-    let cursor_char = if cursor_nibble < 6 {
+    let cursor_char = if cursor_nibble < 8 {
         cursor_nibble
     } else {
         cursor_nibble + 1
@@ -435,10 +435,10 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
             for (i, ch) in text.chars().enumerate() {
                 // Map a character index to its nibble column (`+` is the
                 // offset separator and has no column).
-                let nibble = if i < 6 {
+                let nibble = if i < 8 {
                     Some(i)
                 } else if offsets {
-                    if i == 6 {
+                    if i == 8 {
                         None
                     } else {
                         Some(i - 1)
@@ -457,7 +457,13 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
                     (false, true) => Style::default().bg(BRUSH_BG),
                     (false, false) => Style::default(),
                 };
-                if invalid_offset && i > 6 {
+                // The offset separator and nibbles are dimmer than event
+                // characters unless the cursor or an invalid offset overrides
+                // the foreground.
+                if offsets && i >= 8 {
+                    style = style.fg(Color::DarkGray);
+                }
+                if invalid_offset && i >= 8 {
                     style = style.fg(Color::Red);
                 }
                 if row == cursor_row && track == cursor_track && i == cursor_char {
@@ -1331,5 +1337,35 @@ mod tests {
         assert_eq!(cursor.len(), 1, "the cursor is visible on an empty line");
         assert_eq!(cursor[0], (x, y + 1));
         assert_eq!(buffer[cursor[0]].symbol(), " ");
+    }
+
+    #[test]
+    fn offsets_render_dim_gray_and_keep_their_separator() {
+        let mut app = app_with(4, 1);
+        app.handle_key(Key::ctrl(Code::Char('e')));
+        for c in "00903C64".chars() {
+            app.handle_key(Key::ch(c));
+        }
+        app.handle_key(Key::ch('o'));
+        assert!(app.offsets_visible());
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = screen_rows(buffer);
+        let y = rows
+            .iter()
+            .position(|line| line.contains("00903C64"))
+            .expect("the committed call is rendered");
+        let x = rows[y]
+            .chars()
+            .position(|c| c == '+')
+            .expect("the offset separator is rendered");
+        // The separator and offset characters are dim; the event characters
+        // are not.
+        assert_eq!(buffer[(x as u16, y as u16)].fg, Color::DarkGray);
+        assert_eq!(buffer[(x as u16 + 1, y as u16)].fg, Color::DarkGray);
+        assert_eq!(buffer[(x as u16 + 4, y as u16)].fg, Color::DarkGray);
+        assert_ne!(buffer[(x as u16 - 1, y as u16)].fg, Color::DarkGray);
     }
 }
