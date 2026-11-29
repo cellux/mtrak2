@@ -126,12 +126,20 @@ pub enum Action {
     MoveDown,
     /// Move by a page.
     PageUp,
+    /// Extend the selection by a page upward.
+    SelectPageUp,
     /// Move by a page.
     PageDown,
+    /// Extend the selection by a page downward.
+    SelectPageDown,
     /// Move to the first row.
     Home,
+    /// Extend the selection to the first row.
+    SelectHome,
     /// Move to the last row.
     End,
+    /// Extend the selection to the last row.
+    SelectEnd,
     /// Move to the top-left.
     TopLeft,
     /// Move to the bottom-right.
@@ -238,6 +246,10 @@ pub fn lookup(key: Key) -> Option<Action> {
         (Right, false, false) => A::MoveRight,
         (Up, false, false) => A::MoveUp,
         (Down, false, false) => A::MoveDown,
+        (PageUp, false, true) => A::SelectPageUp,
+        (PageDown, false, true) => A::SelectPageDown,
+        (Home, false, true) => A::SelectHome,
+        (End, false, true) => A::SelectEnd,
         (PageUp, _, _) => A::PageUp,
         (PageDown, _, _) => A::PageDown,
         (Home, false, _) => A::Home,
@@ -297,6 +309,16 @@ mod tests {
         assert_eq!(lookup(Key::ctrl(KeyCode::Char('q'))), Some(Action::Quit));
         assert_eq!(lookup(Key::new(KeyCode::Left)), Some(Action::MoveLeft));
         assert_eq!(lookup(Key::new(KeyCode::PageUp)), Some(Action::PageUp));
+        assert_eq!(
+            lookup(Key::shift(KeyCode::PageUp)),
+            Some(Action::SelectPageUp)
+        );
+        assert_eq!(
+            lookup(Key::shift(KeyCode::PageDown)),
+            Some(Action::SelectPageDown)
+        );
+        assert_eq!(lookup(Key::shift(KeyCode::Home)), Some(Action::SelectHome));
+        assert_eq!(lookup(Key::shift(KeyCode::End)), Some(Action::SelectEnd));
         assert_eq!(lookup(Key::ctrl(KeyCode::Home)), Some(Action::TopLeft));
         assert_eq!(lookup(Key::new(KeyCode::Tab)), Some(Action::NextTrack));
         assert_eq!(lookup(Key::shift(KeyCode::Tab)), Some(Action::PrevTrack));

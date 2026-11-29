@@ -274,6 +274,10 @@ pub struct Selection {
     pub brush_width: usize,
     /// Brush height in rows captured when the selection started.
     pub brush_height: usize,
+    /// Top row of the aligned brush block captured when the selection started.
+    pub brush_top: usize,
+    /// Bottom row of the aligned brush block captured when the selection started.
+    pub brush_bottom: usize,
     /// Nibbles per event cell captured when the selection started.
     pub cell_nibbles: usize,
     /// The current horizontal growth direction (`-1`, `0`, or `1`).
@@ -925,13 +929,12 @@ impl App {
         if self.screen != Screen::Pattern {
             return;
         }
+        // Page size is navigation geometry, not selection geometry. Including
+        // the active selection here makes repeated Shift+PgUp/PgDn grow by an
+        // ever larger number of rows.
         let page = (self.pattern().lpb() as usize)
             .max(self.brush_rect().height())
-            .max(
-                self.selection_bounds()
-                    .map(|rect| rect.height())
-                    .unwrap_or(1),
-            );
+            .max(1);
         let (rows, tracks) = self.pattern_geometry();
         let editing = self.mode.is_editing();
         match action {
@@ -975,6 +978,26 @@ impl App {
                     self.row = (self.row + 1).min(rows.saturating_sub(1));
                 }
                 self.sync_edit();
+            }
+            Action::SelectPageUp => {
+                if editing {
+                    self.extend_selection_by_steps(-1, page);
+                }
+            }
+            Action::SelectPageDown => {
+                if editing {
+                    self.extend_selection_by_steps(1, page);
+                }
+            }
+            Action::SelectHome => {
+                if editing {
+                    self.extend_selection_to_row(-1, 0);
+                }
+            }
+            Action::SelectEnd => {
+                if editing {
+                    self.extend_selection_to_row(1, rows.saturating_sub(1));
+                }
             }
             Action::PageUp => {
                 self.cancel_selection();
@@ -1150,6 +1173,7 @@ impl App {
         // that growing left and right moves by whole cells symmetrically. The
         // narrower stages keep the byte-aligned behavior.
         let (left, right) = match self.brush_width {
+            BrushWidth::Full => (0, total_cols - 1),
             BrushWidth::Eight | BrushWidth::Twelve => {
                 let left = (anchor_col / npc) * npc;
                 (left, (left + brush_width - 1).min(total_cols - 1))
@@ -1158,20 +1182,38 @@ impl App {
                 let left = anchor_col & !1;
                 // Growing right from the second nibble of a one-nibble brush
                 // includes the following byte, matching the documented
-                // examples. Growing left keeps the anchor's own byte.
+                // examples. Growing left keeps the anchor's own byte. Other
+                // brushes round the brush block itself outward, which is not
+                // the same as rounding `anchor_col + width` when the anchor
+                // sits on the second nibble of a byte.
                 let right = if dcol > 0 && brush_width == 1 && anchor_col % 2 == 1 {
                     (anchor_col + 1) | 1
                 } else {
-                    (anchor_col + brush_width - 1) | 1
+                    (left + brush_width - 1) | 1
                 };
                 (left, right.min(total_cols - 1))
             }
         };
-        let bottom = (anchor_row + brush_height - 1).min(rows - 1);
+        // Match the vertical origin used by `brush_rect()`: LPB brushes are
+        // aligned to their LPB block and full-height brushes cover the whole
+        // pattern. The cursor/anchor remains at the original logical row.
+        let (brush_top, brush_bottom) = match self.brush_height {
+            BrushHeight::One => (anchor_row, anchor_row),
+            BrushHeight::Lpb => {
+                let lpb = (self.pattern().lpb() as usize).max(1);
+                let top = (anchor_row / lpb) * lpb;
+                (top, (top + brush_height - 1).min(rows - 1))
+            }
+            BrushHeight::Full => (0, rows - 1),
+        };
         let hdir = dcol.signum();
         let vdir = drow.signum();
         let head = (
-            if vdir > 0 { bottom } else { anchor_row },
+            match vdir {
+                1 => brush_bottom,
+                -1 => brush_top,
+                _ => anchor_row,
+            },
             match hdir {
                 1 => right,
                 -1 => left,
@@ -1182,13 +1224,15 @@ impl App {
             anchor: (anchor_row, anchor_col),
             head,
             bounds: Rect {
-                top: anchor_row,
-                bottom,
+                top: brush_top,
+                bottom: brush_bottom,
                 left,
                 right,
             },
             brush_width,
             brush_height,
+            brush_top,
+            brush_bottom,
             cell_nibbles: npc,
             hdir,
             vdir,
@@ -1250,6 +1294,42 @@ impl App {
         self.row = head.0.min(rows - 1);
         self.set_cursor_column(head.1);
         self.sync_edit();
+    }
+
+    /// Extends a selection by `steps` vertical brush increments.
+    fn extend_selection_by_steps(&mut self, drow: isize, steps: usize) {
+        if self.selection.is_none() {
+            self.create_selection(0, drow);
+        }
+        for _ in 0..steps {
+            let before = self.selection;
+            self.extend_selection(0, drow);
+            if self.selection == before {
+                break;
+            }
+        }
+    }
+
+    /// Extends or shrinks a selection until its logical head reaches a row
+    /// boundary. This intentionally keeps the selection active even when the
+    /// head is already at the boundary.
+    fn extend_selection_to_row(&mut self, drow: isize, target: usize) {
+        if self.selection.is_none() {
+            self.create_selection(0, drow);
+        }
+        loop {
+            let Some(selection) = self.selection else {
+                break;
+            };
+            if selection.head.0 == target {
+                break;
+            }
+            let before = selection;
+            self.extend_selection(0, drow);
+            if self.selection == Some(before) {
+                break;
+            }
+        }
     }
 
     // --- Edit buffers ---------------------------------------------------------
@@ -3716,36 +3796,71 @@ fn grow_horizontal(selection: &mut Selection, dir: isize, cell: usize, total_col
 
 /// Shrinks a horizontally extended selection toward its anchor.
 ///
+/// The anchor block is the smallest selection on the extended side: the anchor
+/// cell for cell-wide brushes, otherwise the byte(s) covered by the brush. This
+/// mirrors `grow_horizontal` step for step, including restoring the near edge
+/// that growth snapped to the anchor cell once the head left the cell.
+///
 /// Returns whether an extension remains on the extended side.
 fn shrink_horizontal(selection: &mut Selection) -> bool {
     let anchor_col = selection.anchor.1;
     let cell = selection.cell_nibbles.max(1);
+    let anchor_cell_start = anchor_col / cell * cell;
+    let anchor_cell_end = anchor_cell_start + cell - 1;
     // Cell-wide brushes shrink by whole cells; narrower brushes keep the
-    // byte-by-byte behavior.
-    let (target_start, target_end, step) = if selection.brush_width >= cell {
-        let start = anchor_col / cell * cell;
-        (start, start + cell - 1, cell)
+    // byte-by-byte behavior, but only inside the anchor cell.
+    let (block_start, block_end, step) = if selection.brush_width >= cell {
+        (anchor_cell_start, anchor_cell_end, cell)
     } else {
-        (anchor_col & !1, anchor_col | 1, 2)
+        let start = anchor_col & !1;
+        (start, (start + selection.brush_width - 1) | 1, 2)
     };
     match selection.hdir.cmp(&0) {
         std::cmp::Ordering::Greater => {
-            if selection.bounds.right > target_end {
-                selection.bounds.right =
-                    selection.bounds.right.saturating_sub(step).max(target_end);
-                selection.bounds.right > target_end
-            } else {
-                false
+            if selection.bounds.right <= block_end {
+                return false;
             }
+            if selection.bounds.right > anchor_cell_end {
+                // Still in (or entering) the whole-cell phase. Step the far
+                // edge by a cell and, once it lands on the anchor cell,
+                // restore the near edge that growth had snapped.
+                let next = selection.bounds.right.saturating_sub(cell);
+                if next > anchor_cell_end {
+                    selection.bounds.right = next;
+                } else {
+                    selection.bounds.right = anchor_cell_end;
+                    selection.bounds.left = block_start;
+                }
+            } else if selection.bounds.left < block_start {
+                // The far edge is back inside the anchor cell but the near
+                // edge is still snapped to the cell boundary.
+                selection.bounds.left = block_start;
+            } else {
+                selection.bounds.right = selection.bounds.right.saturating_sub(step).max(block_end);
+            }
+            selection.bounds.right > block_end
         }
         std::cmp::Ordering::Less => {
-            if selection.bounds.left < target_start {
-                selection.bounds.left =
-                    selection.bounds.left.saturating_add(step).min(target_start);
-                selection.bounds.left < target_start
-            } else {
-                false
+            if selection.bounds.left >= block_start {
+                return false;
             }
+            if selection.bounds.left < anchor_cell_start {
+                // Still in (or returning from) the whole-cell phase.
+                let next = selection.bounds.left.saturating_add(cell);
+                if next < anchor_cell_start {
+                    selection.bounds.left = next;
+                } else {
+                    selection.bounds.left = anchor_cell_start;
+                    selection.bounds.right = block_end;
+                }
+            } else if selection.bounds.right > block_end {
+                // Back inside the anchor cell: restore the snapped near edge
+                // before shrinking the far edge any further.
+                selection.bounds.right = block_end;
+            } else {
+                selection.bounds.left = selection.bounds.left.saturating_add(step).min(block_start);
+            }
+            selection.bounds.left < block_start
         }
         std::cmp::Ordering::Equal => false,
     }
@@ -3765,22 +3880,24 @@ fn grow_vertical(selection: &mut Selection, dir: isize, rows: usize) {
 ///
 /// Returns whether an extension remains on the extended side.
 fn shrink_vertical(selection: &mut Selection) -> bool {
-    let anchor_row = selection.anchor.0;
     let step = selection.brush_height.max(1);
+    let block_end = selection.brush_bottom;
+    // Shrinking downward must stop at the far edge of the aligned anchor
+    // block so the brush height is preserved, mirroring the upward case.
     match selection.vdir.cmp(&0) {
         std::cmp::Ordering::Greater => {
-            if selection.bounds.bottom > anchor_row {
+            if selection.bounds.bottom > block_end {
                 selection.bounds.bottom =
-                    selection.bounds.bottom.saturating_sub(step).max(anchor_row);
-                selection.bounds.bottom > anchor_row
+                    selection.bounds.bottom.saturating_sub(step).max(block_end);
+                selection.bounds.bottom > block_end
             } else {
                 false
             }
         }
         std::cmp::Ordering::Less => {
-            if selection.bounds.top < anchor_row {
-                selection.bounds.top = (selection.bounds.top + step).min(anchor_row);
-                selection.bounds.top < anchor_row
+            if selection.bounds.top < selection.brush_top {
+                selection.bounds.top = (selection.bounds.top + step).min(selection.brush_top);
+                selection.bounds.top < selection.brush_top
             } else {
                 false
             }
@@ -5943,6 +6060,293 @@ mod tests {
         assert_eq!((bounds(&app).top, bounds(&app).bottom), (0, 3));
         app.apply(Action::SelectDown);
         assert_eq!(bounds(&app).bottom, 7);
+    }
+
+    #[test]
+    fn full_width_selection_stays_full_width_when_growing_up() {
+        let mut app = app_with(16, 5);
+        app.track = 4;
+        app.nibble = 5;
+        app.row = 11;
+        app.apply(Action::BrushWider);
+        app.apply(Action::BrushWider);
+        app.apply(Action::BrushWider);
+        assert_eq!(app.brush_width(), BrushWidth::Full);
+
+        for expected_top in (0..=11).rev() {
+            app.apply(Action::SelectUp);
+            assert_eq!(bounds(&app).top, expected_top);
+            assert_eq!(
+                (bounds(&app).left, bounds(&app).right),
+                (0, 39),
+                "full-width selection at row {expected_top}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_selection_aligns_to_the_brush_block() {
+        let mut app = app_with(12, 2);
+        app.row = 5;
+        app.apply(Action::BrushTaller); // LPB = 4
+        app.apply(Action::SelectDown);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (4, 7));
+        assert_eq!(
+            app.cursor().0,
+            7,
+            "the head follows the aligned bottom edge"
+        );
+
+        let mut app = app_with(12, 2);
+        app.row = 5;
+        app.apply(Action::BrushTaller);
+        app.apply(Action::SelectUp);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (4, 7));
+        assert_eq!(app.cursor().0, 4, "the head follows the aligned top edge");
+
+        let mut app = app_with(12, 2);
+        app.row = 5;
+        app.apply(Action::BrushTaller);
+        app.apply(Action::SelectRight);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (4, 7));
+        assert_eq!(
+            app.cursor().0,
+            5,
+            "horizontal selection keeps the logical row"
+        );
+    }
+
+    #[test]
+    fn vertical_selection_reversal_preserves_the_brush_height() {
+        // Brush height 4 (LPB), anchor row 8 in a 20-row pattern.
+        let mut app = app_with(20, 2);
+        app.row = 8;
+        app.apply(Action::BrushTaller);
+        app.apply(Action::SelectDown);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (8, 11));
+        app.apply(Action::SelectDown);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (8, 15));
+        app.apply(Action::SelectDown);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (8, 19));
+        // Reversing shrinks back to the anchor block, not below it, then
+        // grows on the other side by the same brush height.
+        app.apply(Action::SelectUp);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (8, 15));
+        app.apply(Action::SelectUp);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (8, 11));
+        app.apply(Action::SelectUp);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (4, 11));
+        app.apply(Action::SelectUp);
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (0, 11));
+    }
+
+    #[test]
+    fn vertical_selection_up_and_down_reversal_are_symmetric() {
+        let mut up = app_with(16, 2);
+        up.row = 4;
+        up.apply(Action::BrushTaller);
+        up.apply(Action::SelectUp);
+        up.apply(Action::SelectUp);
+        up.apply(Action::SelectDown);
+        assert_eq!((bounds(&up).top, bounds(&up).bottom), (4, 7));
+        up.apply(Action::SelectDown);
+        assert_eq!((bounds(&up).top, bounds(&up).bottom), (4, 11));
+        up.apply(Action::SelectDown);
+        assert_eq!((bounds(&up).top, bounds(&up).bottom), (4, 15));
+    }
+
+    #[test]
+    fn horizontal_selection_reversal_restores_the_anchor_byte() {
+        // 2-nibble brush, anchor column 2 (first byte of the anchor cell).
+        let mut app = app_with(4, 2);
+        app.nibble = 2;
+        app.apply(Action::BrushWider);
+        app.apply(Action::SelectRight);
+        app.apply(Action::SelectRight);
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 7
+            }
+        );
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 15
+            }
+        );
+        // Reversing walks the far edge back and restores the near edge instead
+        // of leaking into the bytes left of the anchor.
+        app.apply(Action::SelectLeft);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 7
+            }
+        );
+        app.apply(Action::SelectLeft);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 5
+            }
+        );
+        app.apply(Action::SelectLeft);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 3
+            }
+        );
+        app.apply(Action::SelectLeft);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 3
+            }
+        );
+    }
+
+    #[test]
+    fn horizontal_selection_reversal_restores_the_anchor_cell_growing_left() {
+        let mut app = app_with(4, 4);
+        app.track = 1;
+        app.nibble = 2;
+        app.apply(Action::BrushWider);
+        app.apply(Action::SelectLeft);
+        app.apply(Action::SelectLeft);
+        app.apply(Action::SelectLeft);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 15
+            }
+        );
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 8,
+                right: 11
+            }
+        );
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 10,
+                right: 11
+            }
+        );
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 10,
+                right: 13
+            }
+        );
+    }
+
+    #[test]
+    fn two_nibble_selection_on_a_second_nibble_covers_one_byte() {
+        let mut app = app_with(4, 2);
+        app.nibble = 3;
+        app.apply(Action::BrushWider);
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 3
+            }
+        );
+        app.apply(Action::SelectRight);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 5
+            }
+        );
+        app.apply(Action::SelectLeft);
+        assert_eq!(
+            bounds(&app),
+            Rect {
+                top: 0,
+                bottom: 0,
+                left: 2,
+                right: 3
+            }
+        );
+    }
+
+    #[test]
+    fn shifted_page_and_boundary_navigation_keep_selection_active() {
+        let mut app = app_with(16, 2);
+        app.row = 8;
+        app.apply(Action::SelectPageUp);
+        assert!(app.selection().is_some());
+        assert_eq!((bounds(&app).top, bounds(&app).bottom), (4, 8));
+        assert_eq!(app.cursor().0, 4);
+
+        app.apply(Action::SelectPageDown);
+        assert!(app.selection().is_some());
+        assert!(app.cursor().0 > 4);
+
+        let mut app = app_with(32, 2);
+        app.row = 8;
+        app.apply(Action::SelectPageDown);
+        assert_eq!(app.cursor().0, 12);
+        app.apply(Action::SelectPageDown);
+        assert_eq!(app.cursor().0, 16);
+        app.apply(Action::SelectPageDown);
+        assert_eq!(app.cursor().0, 20);
+
+        let mut app = app_with(16, 2);
+        app.row = 8;
+        app.apply(Action::SelectHome);
+        assert!(app.selection().is_some());
+        assert_eq!(bounds(&app).top, 0);
+        assert_eq!(app.cursor().0, 0);
+
+        app.apply(Action::SelectEnd);
+        assert!(app.selection().is_some());
+        assert_eq!(bounds(&app).bottom, 15);
+        assert_eq!(app.cursor().0, 15);
     }
 
     #[test]
