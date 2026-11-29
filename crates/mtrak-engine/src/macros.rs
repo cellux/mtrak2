@@ -18,7 +18,7 @@ pub enum SettingChange {
     /// Scale as a 12-bit pitch-class mask.
     Scale(u16),
     /// Modal degree within the scale.
-    ModalDegree(u8),
+    Shift(u8),
 }
 
 /// An effect requested by a running macro.

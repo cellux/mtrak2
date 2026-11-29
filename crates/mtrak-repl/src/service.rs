@@ -67,7 +67,7 @@ pub fn drain_requests(session: &mut ReplSession, app: &mut App, receiver: &Recei
 fn status_table(lua: &mlua::Lua, app: &App) -> mlua::Result<mlua::Table> {
     let table = lua.create_table()?;
     table.set("playing", app.is_playing())?;
-    table.set("row", app.play_row())?;
+    table.set("row", app.playhead_row())?;
     table.set("pattern", app.current_pattern().value())?;
     table.set("mode", format!("{:?}", app.mode()).to_lowercase())?;
     table.set("dirty", app.is_dirty())?;

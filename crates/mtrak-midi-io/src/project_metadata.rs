@@ -10,19 +10,19 @@ use std::collections::BTreeMap;
 
 use mtrak_core::composition::{Composition, Pattern, PatternId};
 use mtrak_core::event::MacroCall;
-use mtrak_core::modules::{default_modules, MODULE_TEMPLATE};
+use mtrak_core::macros::{default_modules, MODULE_TEMPLATE};
 use mtrak_core::settings::{Scale, ScaleRegistry, Settings};
 use mtrak_core::timing::Bpm;
 
-/// Magic prefix shared by metadata chunks and the fallback marker.
+/// Magic prefix shared by project metadata chunks and the fallback marker.
 pub const MAGIC: &[u8] = b"MTRAK";
-/// Sequencer-specific kind byte identifying a metadata chunk.
-pub const KIND_METADATA: u8 = 1;
+/// Sequencer-specific kind byte identifying a project metadata chunk.
+pub const KIND_PROJECT_METADATA: u8 = 1;
 /// Sequencer-specific kind byte identifying the rendered fallback marker.
 pub const KIND_FALLBACK: u8 = 2;
-/// Current metadata format version.
-pub const METADATA_VERSION: u8 = 2;
-/// Largest payload carried by a single metadata chunk.
+/// Current project metadata format version.
+pub const PROJECT_METADATA_VERSION: u8 = 2;
+/// Largest payload carried by a single project metadata chunk.
 pub const MAX_CHUNK_PAYLOAD: usize = 60_000;
 
 const TAG_COMPOSITION: u8 = 0x01;
@@ -31,9 +31,9 @@ const TAG_SCALES: u8 = 0x03;
 const TAG_PATTERNS: u8 = 0x04;
 const TAG_MODULES: u8 = 0x05;
 
-/// A tracker project: the composition plus its Fennel macro module sources.
+/// A project: the composition plus its authored Fennel macro modules.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrackerProject {
+pub struct Project {
     /// The composition itself.
     pub composition: Composition,
     /// Authored Fennel macro modules keyed by ID: module `00` plus user modules
@@ -41,11 +41,11 @@ pub struct TrackerProject {
     pub modules: BTreeMap<u8, String>,
 }
 
-impl TrackerProject {
+impl Project {
     /// A new project around `composition`, containing only the default module
     /// `00` template.
     pub fn new(composition: Composition) -> Self {
-        TrackerProject {
+        Project {
             composition,
             modules: default_modules(),
         }
@@ -59,9 +59,9 @@ impl TrackerProject {
     }
 }
 
-/// Errors from metadata encoding and decoding.
+/// Errors from project metadata encoding and decoding.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum MetadataError {
+pub enum ProjectMetadataError {
     /// The input ended before a value was complete.
     #[error("unexpected end of metadata input")]
     UnexpectedEof,
@@ -81,7 +81,7 @@ pub enum MetadataError {
 
 /// One metadata chunk extracted from a `FF 7F` event.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetadataChunk {
+pub struct ProjectChunk {
     /// Format version.
     pub version: u8,
     /// Zero-based chunk index.
@@ -93,15 +93,15 @@ pub struct MetadataChunk {
 }
 
 /// Parses a sequencer-specific payload as a metadata chunk, if it is one.
-pub fn parse_metadata_chunk(data: &[u8]) -> Option<MetadataChunk> {
+pub fn parse_project_chunk(data: &[u8]) -> Option<ProjectChunk> {
     let rest = data.strip_prefix(MAGIC)?;
-    if rest.first() != Some(&KIND_METADATA) {
+    if rest.first() != Some(&KIND_PROJECT_METADATA) {
         return None;
     }
     if rest.len() < 6 {
         return None;
     }
-    Some(MetadataChunk {
+    Some(ProjectChunk {
         version: rest[1],
         index: u16::from_be_bytes([rest[2], rest[3]]),
         count: u16::from_be_bytes([rest[4], rest[5]]),
@@ -122,30 +122,30 @@ pub fn is_fallback_marker(data: &[u8]) -> bool {
 }
 
 /// Reassembles chunk payloads into the metadata blob.
-pub fn assemble_chunks(chunks: &[MetadataChunk]) -> Result<Vec<u8>, MetadataError> {
+pub fn assemble_chunks(chunks: &[ProjectChunk]) -> Result<Vec<u8>, ProjectMetadataError> {
     let Some(first) = chunks.first() else {
-        return Err(MetadataError::Chunking("no chunks".to_string()));
+        return Err(ProjectMetadataError::Chunking("no chunks".to_string()));
     };
     let count = first.count;
     if count == 0 || chunks.len() != count as usize {
-        return Err(MetadataError::Chunking(format!(
+        return Err(ProjectMetadataError::Chunking(format!(
             "expected {count} chunks, found {}",
             chunks.len()
         )));
     }
-    if first.version != METADATA_VERSION {
-        return Err(MetadataError::UnsupportedVersion(first.version));
+    if first.version != PROJECT_METADATA_VERSION {
+        return Err(ProjectMetadataError::UnsupportedVersion(first.version));
     }
-    let mut ordered: Vec<Option<&MetadataChunk>> = vec![None; count as usize];
+    let mut ordered: Vec<Option<&ProjectChunk>> = vec![None; count as usize];
     for chunk in chunks {
         if chunk.version != first.version {
-            return Err(MetadataError::Chunking("mixed versions".to_string()));
+            return Err(ProjectMetadataError::Chunking("mixed versions".to_string()));
         }
         let slot = ordered
             .get_mut(chunk.index as usize)
-            .ok_or_else(|| MetadataError::Chunking(format!("bad index {}", chunk.index)))?;
+            .ok_or_else(|| ProjectMetadataError::Chunking(format!("bad index {}", chunk.index)))?;
         if slot.is_some() {
-            return Err(MetadataError::Chunking(format!(
+            return Err(ProjectMetadataError::Chunking(format!(
                 "duplicate index {}",
                 chunk.index
             )));
@@ -154,7 +154,8 @@ pub fn assemble_chunks(chunks: &[MetadataChunk]) -> Result<Vec<u8>, MetadataErro
     }
     let mut blob = Vec::new();
     for (i, slot) in ordered.iter().enumerate() {
-        let chunk = slot.ok_or_else(|| MetadataError::Chunking(format!("missing index {i}")))?;
+        let chunk =
+            slot.ok_or_else(|| ProjectMetadataError::Chunking(format!("missing index {i}")))?;
         blob.extend_from_slice(&chunk.payload);
     }
     Ok(blob)
@@ -169,8 +170,8 @@ pub fn encode_chunks(blob: &[u8]) -> Vec<Vec<u8>> {
             let end = (start + MAX_CHUNK_PAYLOAD).min(blob.len());
             let mut w = Writer::new();
             w.bytes(MAGIC);
-            w.u8(KIND_METADATA);
-            w.u8(METADATA_VERSION);
+            w.u8(KIND_PROJECT_METADATA);
+            w.u8(PROJECT_METADATA_VERSION);
             w.u16(i as u16);
             w.u16(count as u16);
             w.bytes(&blob[start..end]);
@@ -180,7 +181,7 @@ pub fn encode_chunks(blob: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// Encodes a whole project into a metadata blob.
-pub fn encode_project(project: &TrackerProject) -> Vec<u8> {
+pub fn encode_project(project: &Project) -> Vec<u8> {
     let mut w = Writer::new();
     section(&mut w, TAG_COMPOSITION, |w| {
         w.u32(project.composition.bpm().q8_8());
@@ -224,7 +225,7 @@ pub fn encode_project(project: &TrackerProject) -> Vec<u8> {
 }
 
 /// Decodes a metadata blob into a project.
-pub fn decode_project(blob: &[u8]) -> Result<TrackerProject, MetadataError> {
+pub fn decode_project(blob: &[u8]) -> Result<Project, ProjectMetadataError> {
     let mut r = Reader::new(blob);
     let mut bpm = Bpm::DEFAULT;
     let mut tpb = 24u32;
@@ -242,7 +243,7 @@ pub fn decode_project(blob: &[u8]) -> Result<TrackerProject, MetadataError> {
         match tag {
             TAG_COMPOSITION => {
                 bpm = Bpm::from_q8_8(s.u32()?)
-                    .ok_or_else(|| MetadataError::Invalid("tempo".to_string()))?;
+                    .ok_or_else(|| ProjectMetadataError::Invalid("tempo".to_string()))?;
                 tpb = s.u32()?;
                 selected = PatternId(s.u8()?);
                 // Optional trailing seed.
@@ -257,7 +258,7 @@ pub fn decode_project(blob: &[u8]) -> Result<TrackerProject, MetadataError> {
                 let count = s.u16()? as usize;
                 for _ in 0..count {
                     let name = String::from_utf8(s.blob()?.to_vec())
-                        .map_err(|_| MetadataError::Invalid("scale name".to_string()))?;
+                        .map_err(|_| ProjectMetadataError::Invalid("scale name".to_string()))?;
                     let mask = s.u16()?;
                     registry.add(&name, Scale::from_mask(mask));
                 }
@@ -273,12 +274,12 @@ pub fn decode_project(blob: &[u8]) -> Result<TrackerProject, MetadataError> {
                 for _ in 0..count {
                     let id = s.u8()?;
                     let source = String::from_utf8(s.blob()?.to_vec())
-                        .map_err(|_| MetadataError::Invalid("module source".to_string()))?;
+                        .map_err(|_| ProjectMetadataError::Invalid("module source".to_string()))?;
                     modules.insert(id, source);
                 }
             }
             _ => {
-                return Err(MetadataError::Invalid(format!(
+                return Err(ProjectMetadataError::Invalid(format!(
                     "unknown section {tag:#04X}"
                 )))
             }
@@ -296,19 +297,19 @@ pub fn decode_project(blob: &[u8]) -> Result<TrackerProject, MetadataError> {
     }
     composition.set_selected_main_raw(selected);
     if composition.pattern(selected).is_none() {
-        return Err(MetadataError::Composition(format!(
+        return Err(ProjectMetadataError::Composition(format!(
             "selected pattern {selected} is missing"
         )));
     }
 
-    Ok(TrackerProject {
+    Ok(Project {
         composition,
         modules,
     })
 }
 
-fn comp_err(error: mtrak_core::composition::CompositionError) -> MetadataError {
-    MetadataError::Composition(error.to_string())
+fn comp_err(error: mtrak_core::composition::CompositionError) -> ProjectMetadataError {
+    ProjectMetadataError::Composition(error.to_string())
 }
 
 fn section(w: &mut Writer, tag: u8, body: impl FnOnce(&mut Writer)) {
@@ -321,14 +322,14 @@ fn section(w: &mut Writer, tag: u8, body: impl FnOnce(&mut Writer)) {
 fn write_settings(w: &mut Writer, settings: &Settings) {
     w.u8(settings.root);
     w.u16(settings.scale.mask());
-    w.u8(settings.modal_degree);
+    w.u8(settings.shift);
 }
 
-fn read_settings(r: &mut Reader<'_>) -> Result<Settings, MetadataError> {
+fn read_settings(r: &mut Reader<'_>) -> Result<Settings, ProjectMetadataError> {
     Ok(Settings {
         root: r.u8()?,
         scale: Scale::from_mask(r.u16()?),
-        modal_degree: r.u8()?,
+        shift: r.u8()?,
     })
 }
 
@@ -347,13 +348,13 @@ fn write_pattern(w: &mut Writer, pattern: &Pattern) {
     for row in 0..pattern.row_count() {
         for track in 0..pattern.track_count() {
             let slot = pattern.slot(row, track).expect("in-range slot");
-            write_call(w, slot.event);
+            write_call(w, slot.value);
             w.u32(slot.offset);
         }
     }
 }
 
-fn read_pattern(r: &mut Reader<'_>) -> Result<Pattern, MetadataError> {
+fn read_pattern(r: &mut Reader<'_>) -> Result<Pattern, ProjectMetadataError> {
     let id = PatternId(r.u8()?);
     let lpb = r.u32()?;
     let rows = r.u32()? as usize;
@@ -361,7 +362,7 @@ fn read_pattern(r: &mut Reader<'_>) -> Result<Pattern, MetadataError> {
     let name = if r.u8()? == 1 {
         Some(
             String::from_utf8(r.blob()?.to_vec())
-                .map_err(|_| MetadataError::Invalid("pattern name".to_string()))?,
+                .map_err(|_| ProjectMetadataError::Invalid("pattern name".to_string()))?,
         )
     } else {
         None
@@ -373,7 +374,7 @@ fn read_pattern(r: &mut Reader<'_>) -> Result<Pattern, MetadataError> {
             let event = read_call(r)?;
             let offset = r.u32()?;
             let slot = pattern.slot_mut(row, track).expect("in-range slot");
-            slot.event = event;
+            slot.value = event;
             slot.offset = offset;
         }
     }
@@ -393,11 +394,11 @@ fn write_call(w: &mut Writer, call: Option<MacroCall>) {
     }
 }
 
-fn read_call(r: &mut Reader<'_>) -> Result<Option<MacroCall>, MetadataError> {
+fn read_call(r: &mut Reader<'_>) -> Result<Option<MacroCall>, ProjectMetadataError> {
     match r.u8()? {
         0 => Ok(None),
         1 => Ok(Some(MacroCall::new(r.u8()?, r.u8()?, r.u8()?, r.u8()?))),
-        other => Err(MetadataError::Invalid(format!("slot tag {other}"))),
+        other => Err(ProjectMetadataError::Invalid(format!("slot tag {other}"))),
     }
 }
 
@@ -454,39 +455,39 @@ impl<'a> Reader<'a> {
         self.pos >= self.buf.len()
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], MetadataError> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ProjectMetadataError> {
         let end = self
             .pos
             .checked_add(n)
             .filter(|end| *end <= self.buf.len())
-            .ok_or(MetadataError::UnexpectedEof)?;
+            .ok_or(ProjectMetadataError::UnexpectedEof)?;
         let slice = &self.buf[self.pos..end];
         self.pos = end;
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8, MetadataError> {
+    fn u8(&mut self) -> Result<u8, ProjectMetadataError> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, MetadataError> {
+    fn u16(&mut self) -> Result<u16, ProjectMetadataError> {
         let bytes = self.take(2)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
-    fn u32(&mut self) -> Result<u32, MetadataError> {
+    fn u32(&mut self) -> Result<u32, ProjectMetadataError> {
         let bytes = self.take(4)?;
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn u64(&mut self) -> Result<u64, MetadataError> {
+    fn u64(&mut self) -> Result<u64, ProjectMetadataError> {
         let bytes = self.take(8)?;
         Ok(u64::from_be_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
     }
 
-    fn blob(&mut self) -> Result<&'a [u8], MetadataError> {
+    fn blob(&mut self) -> Result<&'a [u8], ProjectMetadataError> {
         let len = self.u32()? as usize;
         self.take(len)
     }
@@ -496,31 +497,32 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
-    fn sample_project() -> TrackerProject {
+    fn sample_project() -> Project {
         let mut composition = Composition::new();
         {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(4).unwrap();
             pattern.resize_tracks(2).unwrap();
-            pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0x93, 60, 100)));
-            pattern.set_call(1, 0, Some(MacroCall::new(0x00, 0xB0, 7, 0)));
-            pattern.set_call(2, 1, Some(MacroCall::new(0x02, 0x01, 0x8A, 0)));
-            pattern.set_call(3, 1, Some(MacroCall::new(0x40, 0, 0, 0)));
+            pattern.set_value(0, 0, Some(MacroCall::new(0x00, 0x93, 60, 100)));
+            pattern.set_value(1, 0, Some(MacroCall::new(0x00, 0xB0, 7, 0)));
+            pattern.set_value(2, 1, Some(MacroCall::new(0x02, 0x01, 0x8A, 0)));
+            pattern.set_value(3, 1, Some(MacroCall::new(0x40, 0, 0, 0)));
             pattern.slot_mut(0, 1).unwrap().offset = 3;
-            pattern.slot_mut(2, 1).unwrap().event = Some(MacroCall::new(0x41, 1, 2, 3));
+            pattern.slot_mut(2, 1).unwrap().value = Some(MacroCall::new(0x41, 1, 2, 3));
         }
         let extra = composition.create_pattern(5).unwrap();
-        composition
-            .pattern_mut(extra)
-            .unwrap()
-            .set_call(0, 0, Some(MacroCall::new(0x40, 1, 2, 3)));
+        composition.pattern_mut(extra).unwrap().set_value(
+            0,
+            0,
+            Some(MacroCall::new(0x40, 1, 2, 3)),
+        );
         composition
             .scales_mut()
             .add("weird", Scale::parse_mask("101001010100").unwrap());
         let mut modules = default_modules();
         modules.insert(0x40, "(fn run [ctx a b c] nil)".to_string());
         modules.insert(0, "(register-command :x)".to_string());
-        TrackerProject {
+        Project {
             composition,
             modules,
         }
@@ -541,9 +543,9 @@ mod tests {
         blob.resize(MAX_CHUNK_PAYLOAD * 2 + 17, 0xAB);
         let chunks: Vec<Vec<u8>> = encode_chunks(&blob);
         assert_eq!(chunks.len(), 3);
-        let parsed: Vec<MetadataChunk> = chunks
+        let parsed: Vec<ProjectChunk> = chunks
             .iter()
-            .filter_map(|c| parse_metadata_chunk(c))
+            .filter_map(|c| parse_project_chunk(c))
             .collect();
         assert_eq!(parsed.len(), 3);
         let reassembled = assemble_chunks(&parsed).unwrap();
@@ -554,7 +556,7 @@ mod tests {
     fn fallback_marker_is_recognizable() {
         let marker = fallback_marker();
         assert!(is_fallback_marker(&marker));
-        assert!(parse_metadata_chunk(&marker).is_none());
+        assert!(parse_project_chunk(&marker).is_none());
         assert!(!is_fallback_marker(MAGIC));
     }
 
@@ -562,9 +564,9 @@ mod tests {
     fn corrupt_chunks_are_rejected() {
         let project = sample_project();
         let blob = encode_project(&project);
-        let chunks: Vec<MetadataChunk> = encode_chunks(&blob)
+        let chunks: Vec<ProjectChunk> = encode_chunks(&blob)
             .iter()
-            .filter_map(|c| parse_metadata_chunk(c))
+            .filter_map(|c| parse_project_chunk(c))
             .collect();
         // Drop a chunk.
         let mut fewer = chunks.clone();
@@ -575,7 +577,7 @@ mod tests {
         bad[0].version = 99;
         assert!(matches!(
             assemble_chunks(&bad),
-            Err(MetadataError::UnsupportedVersion(99))
+            Err(ProjectMetadataError::UnsupportedVersion(99))
         ));
     }
 

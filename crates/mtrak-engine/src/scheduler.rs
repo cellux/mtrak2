@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 
 use mtrak_core::composition::{Composition, PatternId};
-use mtrak_core::event::{macro_id, Event, MacroCall, MetaEvent};
+use mtrak_core::event::{Event, MacroCall, MetaEvent};
+use mtrak_core::macros as core_macros;
 use mtrak_core::settings::{Scale, Settings};
 use mtrak_core::timing::{row_ticks, TempoMap, Ticks};
 
@@ -36,7 +37,7 @@ pub const DEFAULT_MAX_TICK: Ticks = 10_000_000;
 /// keeps the run finite and reports the truncation.
 pub const DEFAULT_MAX_INSTANCES: usize = 1024;
 
-struct Instance {
+struct PatternInstance {
     id: u64,
     pattern: PatternId,
     start_tick: Ticks,
@@ -76,7 +77,7 @@ pub struct Engine {
     max_instances: usize,
     overflowed: bool,
     next_id: u64,
-    instances: Vec<Instance>,
+    instances: Vec<PatternInstance>,
     macros: Vec<MacroInstance>,
     factory: Option<Box<dyn MacroFactory>>,
     builtins: Option<MacroRuntime>,
@@ -179,7 +180,7 @@ impl Engine {
         };
         let id = self.next_id;
         self.next_id += 1;
-        self.instances.push(Instance {
+        self.instances.push(PatternInstance {
             id,
             pattern,
             start_tick: self.tick,
@@ -273,7 +274,7 @@ impl Engine {
                 if slot.is_empty() || u64::from(slot.offset) != delta {
                     continue;
                 }
-                let Some(call) = slot.event else {
+                let Some(call) = slot.value else {
                     continue;
                 };
                 due.push(Due {
@@ -295,12 +296,12 @@ impl Engine {
 
     fn handle_macro(&mut self, instance: u64, track: usize, call: MacroCall) {
         let id = call.id;
-        let setup = id == macro_id::SETUP;
-        if setup || macro_id::is_defined_builtin(id) || macro_id::is_user(id) {
+        let setup = id == core_macros::SETUP;
+        if setup || core_macros::is_defined_builtin(id) || core_macros::is_user(id) {
             let created = self.factory.as_mut().and_then(|f| f.create(call));
             match created {
                 Some(macro_) => self.push_macro(instance, track, macro_),
-                None if setup || macro_id::is_defined_builtin(id) => {
+                None if setup || core_macros::is_defined_builtin(id) => {
                     self.builtin_macro(instance, track, call);
                 }
                 None => self
@@ -423,7 +424,7 @@ impl Engine {
         match change {
             SettingChange::Root(value) => target.root = value,
             SettingChange::Scale(mask) => target.scale = Scale::from_mask(mask),
-            SettingChange::ModalDegree(value) => target.modal_degree = value,
+            SettingChange::Shift(value) => target.shift = value,
         }
     }
 
@@ -481,7 +482,7 @@ impl Engine {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.instances.push(Instance {
+        self.instances.push(PatternInstance {
             id,
             pattern,
             start_tick: self.tick,
@@ -590,7 +591,7 @@ mod tests {
     }
 
     fn trigger_call(pattern: PatternId) -> MacroCall {
-        MacroCall::new(macro_id::BUILTIN_TRIGGER, pattern.value(), 0, 0)
+        MacroCall::new(core_macros::BUILTIN_TRIGGER, pattern.value(), 0, 0)
     }
 
     fn comp_with(rows: usize, tracks: usize, lpb: u32) -> Composition {
@@ -618,10 +619,10 @@ mod tests {
         let mut composition = comp_with(4, 1, 4); // tpb 24, row = 6 ticks
         {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
-            pattern.set_call(0, 0, Some(note_call(60)));
-            pattern.set_call(2, 0, Some(note_call(62)));
+            pattern.set_value(0, 0, Some(note_call(60)));
+            pattern.set_value(2, 0, Some(note_call(62)));
             *pattern.slot_mut(1, 0).unwrap() = Slot {
-                event: Some(note_call(64)),
+                value: Some(note_call(64)),
                 offset: 3,
             };
         }
@@ -641,13 +642,13 @@ mod tests {
         {
             let pattern = composition.pattern_mut(child).unwrap();
             pattern.resize_rows(2).unwrap();
-            pattern.set_call(0, 0, Some(note_call(60)));
-            pattern.set_call(1, 0, Some(note_call(62)));
+            pattern.set_value(0, 0, Some(note_call(60)));
+            pattern.set_value(1, 0, Some(note_call(62)));
         }
         composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(trigger_call(child)));
+            .set_value(0, 0, Some(trigger_call(child)));
         let mut engine = Engine::new(composition);
         assert_eq!(engine.composition().tpb(), 120);
         engine.start(PatternId(0));
@@ -666,19 +667,19 @@ mod tests {
             let p = composition.pattern_mut(long).unwrap();
             p.resize_rows(4).unwrap();
             for (i, key) in [60u8, 61, 62, 63].iter().enumerate() {
-                p.set_call(i, 0, Some(note_call(*key)));
+                p.set_value(i, 0, Some(note_call(*key)));
             }
         }
         {
             let p = composition.pattern_mut(short).unwrap();
             p.resize_rows(2).unwrap();
-            p.set_call(0, 0, Some(note_call(70)));
-            p.set_call(1, 0, Some(note_call(71)));
+            p.set_value(0, 0, Some(note_call(70)));
+            p.set_value(1, 0, Some(note_call(71)));
         }
         {
             let parent = composition.pattern_mut(PatternId(0)).unwrap();
-            parent.set_call(0, 0, Some(trigger_call(long))); // tick 0
-            parent.set_call(2, 0, Some(trigger_call(short))); // tick 12 replaces `long`
+            parent.set_value(0, 0, Some(trigger_call(long))); // tick 0
+            parent.set_value(2, 0, Some(trigger_call(short))); // tick 12 replaces `long`
         }
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
@@ -703,13 +704,13 @@ mod tests {
             let p = composition.pattern_mut(child).unwrap();
             p.resize_rows(4).unwrap();
             for (i, key) in [60u8, 61, 62, 63].iter().enumerate() {
-                p.set_call(i, 0, Some(note_call(*key)));
+                p.set_value(i, 0, Some(note_call(*key)));
             }
         }
         composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(trigger_call(child)));
+            .set_value(0, 0, Some(trigger_call(child)));
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
         engine.run();
@@ -726,7 +727,7 @@ mod tests {
         // inner loop in `step` never advances the tick, so the tick bound cannot
         // stop it. The instance bound keeps the run finite and reports it.
         let mut composition = comp_with(1, 1, 4);
-        composition.pattern_mut(PatternId(0)).unwrap().set_call(
+        composition.pattern_mut(PatternId(0)).unwrap().set_value(
             0,
             0,
             Some(trigger_call(PatternId(0))),
@@ -755,12 +756,12 @@ mod tests {
         {
             let p = composition.pattern_mut(other).unwrap();
             p.resize_rows(1).unwrap();
-            p.set_call(0, 0, Some(trigger_call(PatternId(0))));
+            p.set_value(0, 0, Some(trigger_call(PatternId(0))));
         }
         composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(trigger_call(other)));
+            .set_value(0, 0, Some(trigger_call(other)));
         let mut engine = Engine::new(composition);
         engine.set_max_instances(16);
         engine.start(PatternId(0));
@@ -776,12 +777,12 @@ mod tests {
         {
             let p = composition.pattern_mut(child).unwrap();
             p.resize_rows(2).unwrap();
-            p.set_call(0, 0, Some(note_call(72)));
+            p.set_value(0, 0, Some(note_call(72)));
         }
         composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(trigger_call(child)));
+            .set_value(0, 0, Some(trigger_call(child)));
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
         engine.run();
@@ -794,8 +795,8 @@ mod tests {
         let mut composition = comp_with(2, 2, 4);
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_call(0, 1, Some(note_call(61)));
-            p.set_call(0, 0, Some(note_call(60)));
+            p.set_value(0, 1, Some(note_call(61)));
+            p.set_value(0, 0, Some(note_call(60)));
         }
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
@@ -816,12 +817,12 @@ mod tests {
         let mut composition = comp_with(3, 1, 4);
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_call(0, 0, Some(note_call(60)));
+            p.set_value(0, 0, Some(note_call(60)));
             // 120 BPM -> 240 BPM at row 1 (tick 6), encoded as Q8.8 (240, 0).
-            p.set_call(
+            p.set_value(
                 1,
                 0,
-                Some(MacroCall::new(macro_id::BUILTIN_TEMPO, 240, 0, 0)),
+                Some(MacroCall::new(core_macros::BUILTIN_TEMPO, 240, 0, 0)),
             );
         }
         let mut engine = Engine::new(composition);
@@ -841,14 +842,14 @@ mod tests {
         let child = composition.create_pattern(5).unwrap();
         {
             let p = composition.pattern_mut(child).unwrap();
-            p.set_call(0, 0, Some(note_call(70)));
-            p.set_call(1, 0, Some(note_call(71)));
+            p.set_value(0, 0, Some(note_call(70)));
+            p.set_value(1, 0, Some(note_call(71)));
         }
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_call(0, 0, Some(note_call(60)));
-            p.set_call(1, 1, Some(trigger_call(child)));
-            p.set_call(3, 0, Some(note_call(62)));
+            p.set_value(0, 0, Some(note_call(60)));
+            p.set_value(1, 1, Some(trigger_call(child)));
+            p.set_value(3, 0, Some(note_call(62)));
         }
         let mut first = Engine::new(composition.clone());
         first.start(PatternId(0));
@@ -865,8 +866,8 @@ mod tests {
         let mut composition = comp_with(2, 1, 4);
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_call(0, 0, Some(MacroCall::new(0x03, 0, 0, 0))); // undefined built-in
-            p.set_call(1, 0, Some(MacroCall::new(0x80, 0, 0, 0))); // reserved range
+            p.set_value(0, 0, Some(MacroCall::new(0x03, 0, 0, 0))); // undefined built-in
+            p.set_value(1, 0, Some(MacroCall::new(0x80, 0, 0, 0))); // reserved range
         }
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
@@ -942,13 +943,13 @@ mod tests {
             let p = composition.pattern_mut(child).unwrap();
             p.resize_rows(10).unwrap();
             for i in 0..10 {
-                p.set_call(i, 0, Some(note_call(60 + i as u8)));
+                p.set_value(i, 0, Some(note_call(60 + i as u8)));
             }
         }
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_call(0, 0, Some(trigger_call(child))); // tick 0
-            p.set_call(1, 0, Some(MacroCall::new(0x40, 0, 0, 0))); // tick 6
+            p.set_value(0, 0, Some(trigger_call(child))); // tick 0
+            p.set_value(1, 0, Some(MacroCall::new(0x40, 0, 0, 0))); // tick 6
         }
         let mut engine = Engine::new(composition);
         engine.set_macro_factory(Box::new(StopFactory { include }));
@@ -989,13 +990,13 @@ mod tests {
         {
             let p = composition.pattern_mut(child).unwrap();
             p.resize_rows(4).unwrap();
-            p.set_call(0, 0, Some(note_call(60)));
-            p.set_call(1, 0, Some(note_call(61)));
+            p.set_value(0, 0, Some(note_call(60)));
+            p.set_value(1, 0, Some(note_call(61)));
         }
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_call(0, 0, Some(MacroCall::new(0x40, 0, 0, 0))); // starts coroutine
-            p.set_call(1, 0, Some(trigger_call(child))); // replaces child on the same track
+            p.set_value(0, 0, Some(MacroCall::new(0x40, 0, 0, 0))); // starts coroutine
+            p.set_value(1, 0, Some(trigger_call(child))); // replaces child on the same track
         }
         let mut engine = Engine::new(composition);
         engine.set_macro_factory(Box::new(EmitFactory));

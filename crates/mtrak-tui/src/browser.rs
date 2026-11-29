@@ -1,8 +1,8 @@
-//! Filesystem browser state for the `F2` workspace.
+//! Filesystem browser state for the `F2` screen.
 //!
 //! The module owns directory listing, selection, filtering, and the
 //! parent/child navigation memory. It deliberately does not depend on
-//! `ratatui`; [`crate::app::App`] coordinates workspace switching, MIDI loading,
+//! `ratatui`; [`crate::app::App`] coordinates screen switching, MIDI loading,
 //! and status messages, while [`crate::ui`] only draws this state.
 
 use std::collections::HashMap;

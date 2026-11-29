@@ -45,12 +45,13 @@ impl From<u8> for PatternId {
     }
 }
 
-/// One pattern cell: an optional four-byte macro call plus an optional
-/// intra-row tick offset.
+/// One pattern slot: an optional four-byte macro call plus an optional
+/// intra-row tick offset. A slot is the storage element; the TUI presents it as
+/// a grid *cell*.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Slot {
     /// The macro call stored in this cell, or `None` when the slot is empty.
-    pub event: Option<MacroCall>,
+    pub value: Option<MacroCall>,
     /// Global-tick offset within the owning row (0 = exactly on the row).
     pub offset: u32,
 }
@@ -63,11 +64,14 @@ impl Slot {
 
     /// Whether the slot holds no macro call (its offset is then meaningless).
     pub fn is_empty(&self) -> bool {
-        self.event.is_none()
+        self.value.is_none()
     }
 }
 
 /// A pattern: a rows × tracks grid sharing one LPB and one timing grid.
+///
+/// A *track* is a pattern column (one voice). This is unrelated to an SMF
+/// track, which is a container of file events.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Pattern {
     id: PatternId,
@@ -113,7 +117,7 @@ impl Pattern {
         self.name = name;
     }
 
-    /// Lines per beat.
+    /// Lines per beat (rows per beat; the tracker acronym is kept).
     pub fn lpb(&self) -> u32 {
         self.lpb
     }
@@ -128,7 +132,7 @@ impl Pattern {
         self.rows.len()
     }
 
-    /// The number of tracks.
+    /// The number of tracks (pattern columns).
     pub fn track_count(&self) -> usize {
         self.rows.first().map(|r| r.len()).unwrap_or(0)
     }
@@ -145,11 +149,11 @@ impl Pattern {
 
     /// Sets the macro call of a slot, returning whether the coordinates were
     /// valid. Passing `None` clears the slot and its offset.
-    pub fn set_call(&mut self, row: usize, track: usize, call: Option<MacroCall>) -> bool {
+    pub fn set_value(&mut self, row: usize, track: usize, value: Option<MacroCall>) -> bool {
         match self.slot_mut(row, track) {
             Some(slot) => {
-                slot.event = call;
-                if slot.event.is_none() {
+                slot.value = value;
+                if slot.value.is_none() {
                     slot.offset = 0;
                 }
                 true
@@ -241,7 +245,7 @@ pub enum CompositionError {
     PatternSlotOccupied(PatternId),
 }
 
-/// A whole tracker project.
+/// The musical composition: patterns, timing, settings, and scales.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Composition {
     bpm: Bpm,
@@ -378,7 +382,7 @@ impl Composition {
         &mut self.scales
     }
 
-    /// The pattern selected as the playback/export root.
+    /// The main pattern (the playback/export root).
     pub fn selected_main(&self) -> PatternId {
         self.selected_main
     }
@@ -532,14 +536,6 @@ impl Composition {
         self.tpb = new_tpb;
         Ok(())
     }
-
-    /// The composition-global settings, for any existing pattern.
-    ///
-    /// Settings are global-only now, so this ignores `id` except to reject
-    /// patterns that do not exist.
-    pub fn effective_settings(&self, id: PatternId) -> Option<crate::settings::EffectiveSettings> {
-        self.pattern(id).map(|_| self.global_settings)
-    }
 }
 
 impl Default for Composition {
@@ -569,7 +565,7 @@ mod tests {
         assert_eq!(pattern.lpb(), 4);
         assert_eq!(pattern.row_count(), 64);
         assert_eq!(pattern.track_count(), 16);
-        assert_eq!(comp.effective_settings(PatternId(0)).unwrap().root, 60);
+        assert_eq!(comp.global_settings().root, 60);
     }
 
     #[test]
@@ -590,7 +586,7 @@ mod tests {
     #[test]
     fn resizing_preserves_content_and_appends_at_the_end() {
         let mut pattern = Pattern::new(PatternId(0), 4, 2, 2);
-        pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0x90, 60, 100)));
+        pattern.set_value(0, 0, Some(MacroCall::new(0x00, 0x90, 60, 100)));
         pattern.resize_rows(4).unwrap();
         assert_eq!(pattern.row_count(), 4);
         assert!(!pattern.slot(0, 0).unwrap().is_empty());
@@ -685,11 +681,10 @@ mod tests {
     #[test]
     fn settings_are_global_only() {
         let mut comp = Composition::new();
-        let id = comp.create_pattern(4).unwrap();
-        assert_eq!(comp.effective_settings(id).unwrap().root, 60);
+        comp.create_pattern(4).unwrap();
+        assert_eq!(comp.global_settings().root, 60);
         comp.global_settings_mut().root = 67;
-        assert_eq!(comp.effective_settings(id).unwrap().root, 67);
-        assert_eq!(comp.effective_settings(PatternId(0)).unwrap().root, 67);
+        assert_eq!(comp.global_settings().root, 67);
     }
 
     #[test]

@@ -1,11 +1,41 @@
-//! Fennel module source map shared by the model, I/O, and TUI layers.
+//! Macro/module identity: ID ranges, module templates, and built-in sources.
 //!
 //! Project storage keeps every authored module in one ID-keyed map: module
-//! `00` (the editable project/library module) plus the user modules in
-//! `40`–`FF`. The built-in modules `01`–`3F` are embedded in the engine and are
-//! never serialized.
+//! `00` (the setup/library module) plus the user modules in `40`–`FF`. The
+//! built-in modules `01`–`3F` are embedded in the engine and are never
+//! serialized.
 
 use std::collections::BTreeMap;
+
+/// The setup/library module plus the implicit raw-MIDI bridge.
+pub const SETUP: u8 = 0x00;
+/// The built-in pattern-trigger macro.
+pub const BUILTIN_TRIGGER: u8 = 0x01;
+/// The built-in Q8.8 tempo shorthand macro.
+pub const BUILTIN_TEMPO: u8 = 0x02;
+/// The lowest built-in module ID.
+pub const BUILTIN_MIN: u8 = 0x01;
+/// The highest built-in module ID.
+pub const BUILTIN_MAX: u8 = 0x3F;
+/// The lowest user module ID.
+pub const USER_MIN: u8 = 0x40;
+/// The highest user module ID.
+pub const USER_MAX: u8 = 0xFF;
+
+/// Whether `id` is in the built-in range.
+pub fn is_builtin(id: u8) -> bool {
+    (BUILTIN_MIN..=BUILTIN_MAX).contains(&id)
+}
+
+/// Whether `id` is in the user-authorable range.
+pub fn is_user(id: u8) -> bool {
+    (USER_MIN..=USER_MAX).contains(&id)
+}
+
+/// Whether `id` names a built-in that v1 defines.
+pub fn is_defined_builtin(id: u8) -> bool {
+    id == BUILTIN_TRIGGER || id == BUILTIN_TEMPO
+}
 
 /// The module `00` template. It defines neither `run` nor `display`, so the
 /// runtime supplies the default raw-MIDI bridge for both; a project may add
@@ -27,19 +57,11 @@ pub const BUILTIN_MODULES: &[(u8, &str)] = &[
 ];
 
 /// Looks up an embedded built-in module source.
-pub fn builtin_module(id: u8) -> Option<&'static str> {
+pub fn builtin_source(id: u8) -> Option<&'static str> {
     BUILTIN_MODULES
         .iter()
         .find(|(builtin, _)| *builtin == id)
         .map(|(_, source)| *source)
-}
-
-/// The setup/library module ID.
-pub const SETUP: u8 = 0x00;
-
-/// Whether `id` is in the built-in module range (`01`–`3F`).
-pub fn is_builtin_module(id: u8) -> bool {
-    (0x01..=0x3F).contains(&id)
 }
 
 /// The modules present in a brand-new project: just module `00`.

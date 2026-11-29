@@ -7,7 +7,7 @@
 
 use mtrak_core::composition::Pattern;
 
-use crate::edit::{call_nibbles, CellEdit, EVENT_NIBBLES, OFFSET_NIBBLES};
+use crate::edit::{value_nibbles, CellEdit, OFFSET_NIBBLES, VALUE_NIBBLES};
 
 /// A rectangular block of nibbles copied out of a pattern.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,9 +50,9 @@ impl NibbleClipboard {
         offsets_included: bool,
     ) -> Self {
         let nibbles_per_cell = if offsets_included {
-            EVENT_NIBBLES + OFFSET_NIBBLES
+            VALUE_NIBBLES + OFFSET_NIBBLES
         } else {
-            EVENT_NIBBLES
+            VALUE_NIBBLES
         };
         let mut cells = Vec::new();
         for row in top..=bottom {
@@ -99,10 +99,10 @@ impl NibbleClipboard {
                     let total = self.origin_nib + dc;
                     let relative_cell = total / src_npc;
                     let source_nib = total % src_npc;
-                    let dest_nib = if source_nib < EVENT_NIBBLES {
+                    let dest_nib = if source_nib < VALUE_NIBBLES {
                         source_nib
                     } else if dst_offsets {
-                        EVENT_NIBBLES + (source_nib - EVENT_NIBBLES)
+                        VALUE_NIBBLES + (source_nib - VALUE_NIBBLES)
                     } else {
                         continue;
                     };
@@ -123,11 +123,11 @@ fn read_nibble(
     nibbles_per_cell: usize,
 ) -> Option<u8> {
     let slot = pattern.slot(row, track)?;
-    if nibble < EVENT_NIBBLES {
-        return call_nibbles(slot.event)[nibble];
+    if nibble < VALUE_NIBBLES {
+        return value_nibbles(slot.value)[nibble];
     }
-    if nibbles_per_cell > EVENT_NIBBLES {
-        let offset_index = nibble - EVENT_NIBBLES;
+    if nibbles_per_cell > VALUE_NIBBLES {
+        let offset_index = nibble - VALUE_NIBBLES;
         let shift = (OFFSET_NIBBLES - 1 - offset_index) * 4;
         return Some(((slot.offset >> shift) & 0x0F) as u8);
     }
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn mapped_columns_preserve_the_exact_origin() {
         let mut pattern = Pattern::new(PatternId(0), 4, 4, 2);
-        pattern.set_call(0, 0, Some(note()));
+        pattern.set_value(0, 0, Some(note()));
         let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 7, false);
         let mapped = clip.mapped_columns(3, 8, false);
         assert_eq!(mapped[0], (0, 3, 0x0));
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn mapped_columns_skip_offsets_when_the_destination_hides_them() {
         let mut pattern = Pattern::new(PatternId(0), 4, 4, 1);
-        pattern.set_call(0, 0, Some(note()));
+        pattern.set_value(0, 0, Some(note()));
         pattern.slot_mut(0, 0).unwrap().offset = 3;
         let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 9, true);
         let mapped = clip.mapped_columns(0, 8, false);
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn mapped_columns_remap_cells_when_offsets_become_visible() {
         let mut pattern = Pattern::new(PatternId(0), 4, 4, 1);
-        pattern.set_call(0, 0, Some(note()));
+        pattern.set_value(0, 0, Some(note()));
         let clip = NibbleClipboard::from_pattern(&pattern, 0, 0, 0, 7, false);
         // One event cell copied without offsets.
         let mapped = clip.mapped_columns(0, 12, true);

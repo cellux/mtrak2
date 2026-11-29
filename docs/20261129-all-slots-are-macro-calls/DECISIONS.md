@@ -65,3 +65,34 @@ no partial project committed.
 The metadata format is bumped to version 2 to carry four-byte macro calls and
 the expanded module range. Compatibility with version-1 three-byte chunks is
 not required; authoritative chunks always win over the rendered fallback.
+
+## D9 — Terminology unification
+
+A term review unified the vocabulary across the workspace:
+
+- **Module identity lives in one `mtrak_core::macros` module.** The old
+  `event::macro_id` and `modules` modules were merged; `SETUP` is defined once,
+  and `is_builtin` / `is_user` / `is_defined_builtin` / `builtin_source` /
+  `default_modules` share one home. (The module is `macros`, not `macro`,
+  because `macro` is a Rust keyword.)
+- **`Instance` is `PatternInstance`**, pairing with `MacroInstance`.
+- **"workspace" is gone; a top-level view is a `Screen`.**
+- **`ProjectCommand` is the one setup-registered command type** (engine
+  `RegisteredCommand` was renamed and the TUI now re-exports it).
+- **`Slot.value: Option<MacroCall>`** replaces `Slot.event`; the edit buffer,
+  nibble helpers, and tests follow (`CellEdit.value`, `try_value`, …). "Event"
+  now means only the runtime `Event`.
+- **`MacroHost` replaces `MacroSource`** for the runtime provider; "source"
+  means Fennel source text.
+- **`EffectiveSettings` is gone**; settings are global, so callers use
+  `Settings` / `global_settings()`.
+- **`TrackerProject` is `Project`**; `Composition` is the musical composition.
+- **The musical setting/command is `shift`** (`:shift` / `:sh`, `Settings.shift`,
+  `SettingChange::Shift`, `get-setting :shift`).
+- **The key-code enum is `KeyCode`**, freeing `Code` for the module editor.
+- **`LongEventTable`** replaces `LongDispatcher` for import.
+- **`ProjectChunk` / `ProjectMetadataError`** replace the `Metadata*` names, and
+  the module is `project_metadata`.
+
+Slot vs cell, main pattern, playhead, display-vs-render, and pattern-track
+vs SMF-track are now documented in place rather than renamed.

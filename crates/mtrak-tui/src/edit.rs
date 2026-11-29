@@ -10,8 +10,8 @@
 use mtrak_core::composition::Slot;
 use mtrak_core::event::MacroCall;
 
-/// Number of event nibbles in one cell: four macro-call bytes.
-pub const EVENT_NIBBLES: usize = 8;
+/// Number of value nibbles in one cell: four macro-call bytes.
+pub const VALUE_NIBBLES: usize = 8;
 /// Number of offset nibbles when offsets are visible.
 pub const OFFSET_NIBBLES: usize = 4;
 
@@ -22,8 +22,8 @@ pub struct CellEdit {
     pub row: usize,
     /// The track being edited.
     pub track: usize,
-    /// Macro-call nibbles (`None` = blank).
-    pub event: [Option<u8>; EVENT_NIBBLES],
+    /// The macro-call value nibbles (`None` = blank).
+    pub value: [Option<u8>; VALUE_NIBBLES],
     /// Offset nibbles (`None` = blank).
     pub offset: [Option<u8>; OFFSET_NIBBLES],
     /// Whether the offset buffer participates in the cursor.
@@ -38,7 +38,7 @@ impl CellEdit {
         CellEdit {
             row,
             track,
-            event: [None; EVENT_NIBBLES],
+            value: [None; VALUE_NIBBLES],
             offset: [None; OFFSET_NIBBLES],
             offset_visible,
             offset_invalid: false,
@@ -48,7 +48,7 @@ impl CellEdit {
     /// A buffer populated from a slot, or blank for an empty slot.
     pub fn from_slot(row: usize, track: usize, slot: &Slot, offset_visible: bool) -> Self {
         let mut edit = CellEdit::blank(row, track, offset_visible);
-        edit.event = call_nibbles(slot.event);
+        edit.value = value_nibbles(slot.value);
         let offset = slot.offset;
         for (i, nibble) in edit.offset.iter_mut().enumerate() {
             let shift = (OFFSET_NIBBLES - 1 - i) * 4;
@@ -58,45 +58,45 @@ impl CellEdit {
     }
 
     /// The value of macro-call byte `index`, if both nibbles are present.
-    pub fn event_byte(&self, index: usize) -> Option<u8> {
-        let hi = self.event.get(index * 2).copied().flatten()?;
-        let lo = self.event.get(index * 2 + 1).copied().flatten()?;
+    pub fn value_byte(&self, index: usize) -> Option<u8> {
+        let hi = self.value.get(index * 2).copied().flatten()?;
+        let lo = self.value.get(index * 2 + 1).copied().flatten()?;
         Some((hi << 4) | lo)
     }
 
-    /// Sets the nibble at `index` (event first, then offset when visible).
+    /// Sets the nibble at `index` (value first, then offset when visible).
     pub fn set_nibble(&mut self, index: usize, value: u8) {
         let value = value & 0x0F;
-        if index < EVENT_NIBBLES {
-            self.event[index] = Some(value);
-        } else if self.offset_visible && index < EVENT_NIBBLES + OFFSET_NIBBLES {
-            self.offset[index - EVENT_NIBBLES] = Some(value);
+        if index < VALUE_NIBBLES {
+            self.value[index] = Some(value);
+        } else if self.offset_visible && index < VALUE_NIBBLES + OFFSET_NIBBLES {
+            self.offset[index - VALUE_NIBBLES] = Some(value);
             self.offset_invalid = false;
         }
     }
 
     /// Blanks the nibble at `index`, if the cell has one.
     pub fn clear_nibble(&mut self, index: usize) {
-        if index < EVENT_NIBBLES {
-            self.event[index] = None;
-        } else if self.offset_visible && index < EVENT_NIBBLES + OFFSET_NIBBLES {
-            self.offset[index - EVENT_NIBBLES] = None;
+        if index < VALUE_NIBBLES {
+            self.value[index] = None;
+        } else if self.offset_visible && index < VALUE_NIBBLES + OFFSET_NIBBLES {
+            self.offset[index - VALUE_NIBBLES] = None;
             self.offset_invalid = false;
         }
     }
 
     /// Whether every macro-call nibble is blank.
-    pub fn event_is_blank(&self) -> bool {
-        self.event.iter().all(Option::is_none)
+    pub fn value_is_blank(&self) -> bool {
+        self.value.iter().all(Option::is_none)
     }
 
     /// Converts the buffer to a macro call when all four bytes are present.
     ///
     /// Incomplete input returns `None`; the caller keeps the buffer.
-    pub fn try_call(&self) -> Option<MacroCall> {
+    pub fn try_value(&self) -> Option<MacroCall> {
         let mut bytes = [0u8; 4];
         for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = self.event_byte(index)?;
+            *byte = self.value_byte(index)?;
         }
         Some(MacroCall::from_bytes(bytes))
     }
@@ -104,15 +104,15 @@ impl CellEdit {
     /// The macro call committed when the user leaves the cell.
     ///
     /// A blank buffer clears the slot; otherwise blanks are zero-filled.
-    pub fn finalize_call(&self) -> Option<MacroCall> {
-        if self.event_is_blank() {
+    pub fn finalize_value(&self) -> Option<MacroCall> {
+        if self.value_is_blank() {
             return None;
         }
         let mut filled = self.clone();
-        for nibble in filled.event.iter_mut() {
+        for nibble in filled.value.iter_mut() {
             *nibble = Some(nibble.unwrap_or(0));
         }
-        filled.try_call()
+        filled.try_value()
     }
 
     /// The offset value if every nibble is present and the value is in range.
@@ -135,8 +135,8 @@ impl CellEdit {
     }
 
     /// Renders the macro-call nibbles, using `·` for blanks.
-    pub fn event_text(&self) -> String {
-        self.event
+    pub fn value_text(&self) -> String {
+        self.value
             .iter()
             .map(|n| nibble_char(*n))
             .collect::<String>()
@@ -152,8 +152,8 @@ impl CellEdit {
 }
 
 /// Extracts the eight nibbles of a macro call, blank for an empty slot.
-pub fn call_nibbles(call: Option<MacroCall>) -> [Option<u8>; EVENT_NIBBLES] {
-    let mut out = [None; EVENT_NIBBLES];
+pub fn value_nibbles(call: Option<MacroCall>) -> [Option<u8>; VALUE_NIBBLES] {
+    let mut out = [None; VALUE_NIBBLES];
     let Some(call) = call else {
         return out;
     };
@@ -184,27 +184,27 @@ mod tests {
     #[test]
     fn existing_calls_populate_the_buffer() {
         let slot = Slot {
-            event: Some(note_call()),
+            value: Some(note_call()),
             offset: 0x12,
         };
         let edit = CellEdit::from_slot(0, 0, &slot, true);
-        assert_eq!(edit.event_text(), "00903C64");
+        assert_eq!(edit.value_text(), "00903C64");
         assert_eq!(edit.offset_text(), "0012");
-        assert_eq!(edit.try_call(), Some(note_call()));
+        assert_eq!(edit.try_value(), Some(note_call()));
         assert_eq!(edit.try_offset(24), Some(0x12));
     }
 
     #[test]
     fn empty_buffers_begin_blank_and_finalize_to_empty() {
         let mut edit = CellEdit::blank(0, 0, false);
-        assert!(edit.event_is_blank());
-        assert_eq!(edit.try_call(), None);
-        assert_eq!(edit.finalize_call(), None);
+        assert!(edit.value_is_blank());
+        assert_eq!(edit.try_value(), None);
+        assert_eq!(edit.finalize_value(), None);
         // Typing a complete call commits it.
         for (i, nibble) in [0, 0, 9, 0, 3, 0xC, 6, 4].into_iter().enumerate() {
             edit.set_nibble(i, nibble);
         }
-        assert_eq!(edit.try_call(), Some(note_call()));
+        assert_eq!(edit.try_value(), Some(note_call()));
     }
 
     #[test]
@@ -213,8 +213,8 @@ mod tests {
         // Only the macro ID is typed: the arguments commit as zero.
         edit.set_nibble(0, 4);
         edit.set_nibble(1, 1);
-        assert_eq!(edit.try_call(), None);
-        assert_eq!(edit.finalize_call(), Some(MacroCall::new(0x41, 0, 0, 0)));
+        assert_eq!(edit.try_value(), None);
+        assert_eq!(edit.finalize_value(), Some(MacroCall::new(0x41, 0, 0, 0)));
     }
 
     #[test]
@@ -224,7 +224,7 @@ mod tests {
         edit.set_nibble(8, 7);
         edit.clear_nibble(0);
         edit.clear_nibble(8);
-        assert_eq!(edit.event_text(), "········");
+        assert_eq!(edit.value_text(), "········");
         assert_eq!(edit.offset_text(), "····");
         // Out-of-range indices are ignored.
         edit.clear_nibble(12);
@@ -240,7 +240,7 @@ mod tests {
             edit.set_nibble(i, nibble);
         }
         assert_eq!(
-            edit.try_call(),
+            edit.try_value(),
             Some(MacroCall::new(0x80, 0x12, 0x34, 0x56))
         );
     }
@@ -249,12 +249,12 @@ mod tests {
     fn offset_validation_and_clamping() {
         let mut edit = CellEdit::blank(0, 0, true);
         for (i, nibble) in [0, 0, 0, 5].into_iter().enumerate() {
-            edit.set_nibble(EVENT_NIBBLES + i, nibble);
+            edit.set_nibble(VALUE_NIBBLES + i, nibble);
         }
         assert_eq!(edit.try_offset(24), Some(5));
         // 0x0018 == 24, which is outside the valid `0..24` range.
-        edit.set_nibble(EVENT_NIBBLES + 2, 0x1);
-        edit.set_nibble(EVENT_NIBBLES + 3, 0x8);
+        edit.set_nibble(VALUE_NIBBLES + 2, 0x1);
+        edit.set_nibble(VALUE_NIBBLES + 3, 0x8);
         assert_eq!(edit.try_offset(24), None, "out of range stays buffered");
         assert_eq!(edit.finalize_offset(24), 23, "clamped to the last tick");
     }

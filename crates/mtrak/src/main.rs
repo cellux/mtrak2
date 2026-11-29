@@ -156,7 +156,7 @@ fn build_app(path: Option<String>) -> Result<App, String> {
             (loaded.project, Some(canonical))
         }
         None => (
-            mtrak_midi_io::TrackerProject::new(mtrak_core::composition::Composition::new()),
+            mtrak_midi_io::Project::new(mtrak_core::composition::Composition::new()),
             None,
         ),
     };
@@ -178,9 +178,9 @@ fn build_app(path: Option<String>) -> Result<App, String> {
     }
     app.set_midi(manager);
 
-    if let Some((source, commands)) = macro_support::MacroRuntimeSource::build(app.project()) {
+    if let Some((host, commands)) = macro_support::MacroRuntimeHost::build(app.project()) {
         app.set_project_commands(commands);
-        app.set_macro_source(Box::new(source));
+        app.set_macro_host(Box::new(host));
     }
 
     Ok(app)
@@ -203,34 +203,32 @@ mod macro_support {
     use std::collections::BTreeMap;
 
     use mtrak_core::event::MacroCall;
-    use mtrak_core::modules::SETUP;
+    use mtrak_core::macros::SETUP;
     use mtrak_engine::macros::MacroFactory;
     use mtrak_engine::runtime::{
         DisplayCtx, DisplayResult, MacroLimits, MacroRuntime, RuntimeMacroFactory,
     };
-    use mtrak_midi_io::TrackerProject;
-    use mtrak_tui::{MacroSource, ProjectCommand};
+    use mtrak_midi_io::Project;
+    use mtrak_tui::{MacroHost, ProjectCommand};
 
-    /// A macro source that renders user macros through a Fennel runtime.
-    pub struct MacroRuntimeSource {
+    /// A macro host that renders user macros through a Fennel runtime.
+    pub struct MacroRuntimeHost {
         runtime: MacroRuntime,
     }
 
-    impl MacroRuntimeSource {
-        /// Builds a runtime from the project's macro sources, returning the
-        /// source and the project-defined commands it registered.
-        pub fn build(
-            project: &TrackerProject,
-        ) -> Option<(MacroRuntimeSource, Vec<ProjectCommand>)> {
-            let mut source = MacroRuntimeSource {
+    impl MacroRuntimeHost {
+        /// Builds a runtime from the project's macro modules, returning the
+        /// host and the project-defined commands it registered.
+        pub fn build(project: &Project) -> Option<(MacroRuntimeHost, Vec<ProjectCommand>)> {
+            let mut host = MacroRuntimeHost {
                 runtime: MacroRuntime::new(MacroLimits::default()).ok()?,
             };
-            let commands = source.reload(&project.modules).ok()?;
-            Some((source, commands))
+            let commands = host.reload(&project.modules).ok()?;
+            Some((host, commands))
         }
     }
 
-    impl MacroSource for MacroRuntimeSource {
+    impl MacroHost for MacroRuntimeHost {
         fn factory(&self) -> Option<Box<dyn MacroFactory>> {
             Some(Box::new(RuntimeMacroFactory::new(self.runtime.clone())))
         }
@@ -253,14 +251,7 @@ mod macro_support {
                 }
             }
             runtime.validate().map_err(|e| e.to_string())?;
-            let commands = runtime
-                .commands()
-                .into_iter()
-                .map(|command| ProjectCommand {
-                    name: command.name,
-                    description: command.description,
-                })
-                .collect();
+            let commands = runtime.commands();
             self.runtime = runtime;
             Ok(commands)
         }

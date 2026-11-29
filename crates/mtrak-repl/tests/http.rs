@@ -7,12 +7,12 @@ use std::thread;
 use std::time::Duration;
 
 use mtrak_core::composition::Composition;
-use mtrak_midi_io::TrackerProject;
+use mtrak_midi_io::Project;
 use mtrak_repl::{handle_request, ReplService, ReplSession};
 use mtrak_tui::App;
 
 fn test_app() -> App {
-    App::new(TrackerProject::new(Composition::new()))
+    App::new(Project::new(Composition::new()))
 }
 
 /// A running service plus the application-thread handler that services it.

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{
-    self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    self, Event as CtEvent, KeyCode as CtKeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -24,7 +24,7 @@ use crate::app::{App, Mode, Screen};
 use crate::browser::{Browser, Entry};
 use crate::chooser::ChooserKind;
 use crate::code::{highlight, TokenKind};
-use crate::key::{Code, Key};
+use crate::key::{Key, KeyCode};
 
 /// Longest the loop sleeps before polling input again. This caps how long a
 /// key press can wait while playback is idle, and bounds redraw latency.
@@ -77,7 +77,7 @@ fn event_loop<B: Backend>(
     on_tick: &mut impl FnMut(&mut App),
 ) -> io::Result<()> {
     let mut last = Instant::now();
-    let mut playing_row = app.play_row();
+    let mut playing_row = app.playhead_row();
     let mut dirty = true;
     while !app.should_quit() {
         on_tick(app);
@@ -109,8 +109,8 @@ fn event_loop<B: Backend>(
         last = now;
         if app.is_playing() {
             app.tick_playback(delta.as_micros() as u64);
-            if app.play_row() != playing_row {
-                playing_row = app.play_row();
+            if app.playhead_row() != playing_row {
+                playing_row = app.playhead_row();
                 dirty = true;
             }
             if !app.is_playing() {
@@ -124,25 +124,25 @@ fn event_loop<B: Backend>(
 
 fn convert_key(key: KeyEvent) -> Option<Key> {
     let code = match key.code {
-        KeyCode::Char(c) => Code::Char(c),
-        KeyCode::Enter => Code::Enter,
-        KeyCode::Esc => Code::Esc,
-        KeyCode::Backspace => Code::Backspace,
-        KeyCode::Delete => Code::Delete,
-        KeyCode::Insert => Code::Insert,
-        KeyCode::Left => Code::Left,
-        KeyCode::Right => Code::Right,
-        KeyCode::Up => Code::Up,
-        KeyCode::Down => Code::Down,
-        KeyCode::PageUp => Code::PageUp,
-        KeyCode::PageDown => Code::PageDown,
-        KeyCode::Home => Code::Home,
-        KeyCode::End => Code::End,
-        KeyCode::Tab | KeyCode::BackTab => Code::Tab,
-        KeyCode::F(n) => Code::Function(n),
+        CtKeyCode::Char(c) => KeyCode::Char(c),
+        CtKeyCode::Enter => KeyCode::Enter,
+        CtKeyCode::Esc => KeyCode::Esc,
+        CtKeyCode::Backspace => KeyCode::Backspace,
+        CtKeyCode::Delete => KeyCode::Delete,
+        CtKeyCode::Insert => KeyCode::Insert,
+        CtKeyCode::Left => KeyCode::Left,
+        CtKeyCode::Right => KeyCode::Right,
+        CtKeyCode::Up => KeyCode::Up,
+        CtKeyCode::Down => KeyCode::Down,
+        CtKeyCode::PageUp => KeyCode::PageUp,
+        CtKeyCode::PageDown => KeyCode::PageDown,
+        CtKeyCode::Home => KeyCode::Home,
+        CtKeyCode::End => KeyCode::End,
+        CtKeyCode::Tab | CtKeyCode::BackTab => KeyCode::Tab,
+        CtKeyCode::F(n) => KeyCode::Function(n),
         _ => return None,
     };
-    let back_tab = matches!(key.code, KeyCode::BackTab);
+    let back_tab = matches!(key.code, CtKeyCode::BackTab);
     Some(Key {
         code,
         ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
@@ -221,7 +221,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Area) {
             composition.bpm(),
             composition.tpb(),
             screen,
-            mtrak_core::settings::format_note(app.effective_settings().root),
+            mtrak_core::settings::format_note(app.settings().root),
         )),
         Span::raw(if app.transpose() == 0 {
             String::new()
@@ -366,7 +366,7 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
     let visible_rows = (inner.height as usize).saturating_sub(1).max(1);
     let (cursor_row, cursor_track, cursor_nibble) = app.cursor();
     let view_row = if app.is_playing() && app.follows_playhead() {
-        app.play_row()
+        app.playhead_row()
     } else {
         cursor_row
     };
@@ -395,7 +395,7 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
     lines.push(Line::from(header));
 
     for row in row_off..(row_off + visible_rows).min(rows) {
-        let playing = app.is_playing() && row == app.play_row();
+        let playing = app.is_playing() && row == app.playhead_row();
         let row_style = if lpb != 0 && row % lpb == 0 {
             Style::default().fg(Color::Cyan)
         } else {
@@ -429,7 +429,7 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
         spans.push(Span::styled(marker.to_string(), marker_style));
         spans.push(Span::styled(" ", row_style));
         for track in track_off..(track_off + visible_tracks).min(tracks) {
-            let text = app.cell_display(row, track);
+            let text = app.cell_text(row, track);
             let invalid_offset =
                 offsets && row == cursor_row && track == cursor_track && app.offset_invalid();
             for (i, ch) in text.chars().enumerate() {
@@ -907,7 +907,7 @@ mod tests {
     }
 
     fn app_with(rows: usize, tracks: usize) -> App {
-        let mut project = mtrak_midi_io::TrackerProject::new(Composition::new());
+        let mut project = mtrak_midi_io::Project::new(Composition::new());
         {
             let pattern = project
                 .composition
@@ -995,7 +995,7 @@ mod tests {
     #[test]
     fn chooser_renders_hex_row_and_column_labels() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::alt(Code::Enter));
+        app.handle_key(Key::alt(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Chooser);
 
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn typing_a_byte_bands_its_row_and_then_its_column() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::alt(Code::Enter));
+        app.handle_key(Key::alt(KeyCode::Enter));
 
         // Coordinates of cell (row, col): the popup is centered, has a border,
         // and a three-cell label before the 3-cell-wide cells.
@@ -1063,7 +1063,7 @@ mod tests {
         assert_ne!(buffer[cell(0, 14)].bg, CHOOSER_AXIS_BG);
 
         // Moving abandons the typed byte and its bands.
-        app.handle_key(Key::new(Code::Right));
+        app.handle_key(Key::new(KeyCode::Right));
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         assert_ne!(buffer[cell(0, 15)].bg, CHOOSER_AXIS_BG);
@@ -1096,7 +1096,7 @@ mod tests {
         };
 
         assert!(marker_visible(&mut terminal, &app), "playhead is in view");
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         assert_eq!(app.mode(), Mode::Edit);
         assert!(!app.follows_playhead());
         app.apply(Action::Home);
@@ -1119,7 +1119,7 @@ mod tests {
         for ch in format!("r {dir}/").chars() {
             app.handle_key(Key::ch(ch));
         }
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
 
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -1159,11 +1159,11 @@ mod tests {
             "the pattern's LPB is shown after its ID"
         );
 
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         assert_eq!(app.mode(), Mode::Rec);
         assert!(header(&mut terminal, &app).contains("REC"));
 
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         assert_eq!(app.mode(), Mode::Edit);
         assert!(header(&mut terminal, &app).contains("EDIT"));
 
@@ -1194,7 +1194,7 @@ mod tests {
         let shown = shown.to_string_lossy().into_owned();
 
         let mut app = app_with(4, 1);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         assert_eq!(app.screen(), Screen::Browser);
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -1238,7 +1238,7 @@ mod tests {
         std::env::set_current_dir(&dir).unwrap();
 
         let mut app = app_with(4, 1);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         for ch in "mid".chars() {
             app.handle_key(Key::ch(ch));
         }
@@ -1278,7 +1278,7 @@ mod tests {
 
         {
             let mut app = app_with(4, 1);
-            app.handle_key(Key::new(Code::Function(2)));
+            app.handle_key(Key::new(KeyCode::Function(2)));
             let mut terminal = Terminal::new(TestBackend::new(8, 3)).unwrap();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
             assert!(app.browser().unwrap().visible_entries().is_empty());
@@ -1290,8 +1290,8 @@ mod tests {
             std::fs::write(dir.join(format!("file-{index:02}.mid")), b"").unwrap();
         }
         let mut app = app_with(4, 1);
-        app.handle_key(Key::new(Code::Function(2)));
-        app.handle_key(Key::new(Code::End));
+        app.handle_key(Key::new(KeyCode::Function(2)));
+        app.handle_key(Key::new(KeyCode::End));
         assert_eq!(app.browser().unwrap().selected(), Some(long.as_str()));
         let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -1307,7 +1307,7 @@ mod tests {
     #[test]
     fn code_cursor_is_visible_on_empty_lines_without_highlighting_the_line() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         assert_eq!(app.screen(), Screen::Code);
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         let render = |terminal: &mut Terminal<TestBackend>, app: &App| {
@@ -1331,7 +1331,7 @@ mod tests {
 
         // The second line of the module template is empty; the cursor must
         // still be drawn there, without lighting up the whole line.
-        app.handle_key(Key::new(Code::Down));
+        app.handle_key(Key::new(KeyCode::Down));
         let buffer = render(&mut terminal, &app);
         let cursor = cells_with_bg(&buffer, Color::Blue);
         assert_eq!(cursor.len(), 1, "the cursor is visible on an empty line");
@@ -1342,7 +1342,7 @@ mod tests {
     #[test]
     fn offsets_render_dim_gray_and_keep_their_separator() {
         let mut app = app_with(4, 1);
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         for c in "00903C64".chars() {
             app.handle_key(Key::ch(c));
         }

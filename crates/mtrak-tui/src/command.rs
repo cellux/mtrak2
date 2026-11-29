@@ -14,8 +14,8 @@ pub struct ScaleArgs {
     pub root: Option<String>,
     /// A scale name.
     pub scale: Option<String>,
-    /// A modal degree (from `+MODE`).
-    pub mode: Option<u32>,
+    /// A shift (from `+SHIFT`).
+    pub shift: Option<u32>,
     /// `add NAME MASK`.
     pub add: Option<(String, u16)>,
     /// `use NAME`.
@@ -56,8 +56,8 @@ pub enum Command {
     Root(String),
     /// `:scale` / `:sca` / `:s`.
     Scale(ScaleArgs),
-    /// `:mode INTEGER` / `:m`.
-    Mode(u32),
+    /// `:shift INTEGER` / `:sh`.
+    Shift(u32),
     /// `:rows INTEGER`.
     Rows(u32),
     /// `:tracks INTEGER`.
@@ -153,7 +153,7 @@ pub fn parse(input: &str) -> Result<Command, String> {
                 .to_string(),
         ),
         "scale" | "sca" | "s" => Command::Scale(parse_scale_args(&rest)?),
-        "mode" | "m" => Command::Mode(int_arg(&rest, "mode")?),
+        "shift" | "sh" => Command::Shift(int_arg(&rest, "shift")?),
         "rows" => Command::Rows(int_arg(&rest, "rows")?),
         "tracks" => Command::Tracks(int_arg(&rest, "tracks")?),
         "pattern" | "pat" => parse_pattern(&rest)?,
@@ -230,10 +230,9 @@ fn parse_scale_args(rest: &[&str]) -> Result<ScaleArgs, String> {
                 i += 1;
             }
             other => {
-                if let Some(mode) = other.strip_prefix('+') {
-                    args.mode = Some(
-                        parse_int(mode).ok_or_else(|| format!("invalid modal degree: {mode}"))?,
-                    );
+                if let Some(shift) = other.strip_prefix('+') {
+                    args.shift =
+                        Some(parse_int(shift).ok_or_else(|| format!("invalid shift: {shift}"))?);
                 } else if parse_note(other).is_some() {
                     args.root = Some(other.to_string());
                 } else {
@@ -326,8 +325,8 @@ mod tests {
         assert_eq!(parse(":bpm 0x40"), Ok(Command::Bpm(64)));
         assert_eq!(parse(":tpb 24"), Ok(Command::Tpb(24)));
         assert_eq!(parse(":lpb 8"), Ok(Command::Lpb(8)));
-        assert_eq!(parse(":m 2"), Ok(Command::Mode(2)));
-        assert_eq!(parse(":mode 2"), Ok(Command::Mode(2)));
+        assert_eq!(parse(":sh 2"), Ok(Command::Shift(2)));
+        assert_eq!(parse(":shift 2"), Ok(Command::Shift(2)));
         assert_eq!(parse(":rows 64"), Ok(Command::Rows(64)));
         assert_eq!(parse(":tracks 16"), Ok(Command::Tracks(16)));
         assert_eq!(parse(":root C-4"), Ok(Command::Root("C-4".to_string())));
@@ -362,7 +361,7 @@ mod tests {
             Command::Scale(args) => {
                 assert_eq!(args.root.as_deref(), Some("C-4"));
                 assert_eq!(args.scale.as_deref(), Some("major"));
-                assert_eq!(args.mode, Some(1));
+                assert_eq!(args.shift, Some(1));
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -370,7 +369,7 @@ mod tests {
         let parsed = parse(":s +2 minor").unwrap();
         match parsed {
             Command::Scale(args) => {
-                assert_eq!(args.mode, Some(2));
+                assert_eq!(args.shift, Some(2));
                 assert_eq!(args.scale.as_deref(), Some("minor"));
             }
             other => panic!("unexpected {other:?}"),
@@ -422,7 +421,7 @@ mod tests {
     #[test]
     fn invalid_inputs_error_without_panicking() {
         assert!(parse(":bpm abc").is_err());
-        assert!(parse(":mode").is_err());
+        assert!(parse(":shift").is_err());
         assert!(parse(":nonsense").is_err());
         assert!(parse("").is_err());
         assert!(parse(":scale add bad 1234").is_err());

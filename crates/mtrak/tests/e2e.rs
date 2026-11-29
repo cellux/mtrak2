@@ -5,22 +5,23 @@
 //! accept is committed as bytes next to the test that reads it.
 
 use mtrak_core::composition::{Composition, PatternId};
-use mtrak_core::event::{macro_id, ChannelKind, Event, MacroCall};
+use mtrak_core::event::{ChannelKind, Event, MacroCall};
+use mtrak_core::macros;
 use mtrak_core::timing::Bpm;
 use mtrak_engine::runtime::{MacroLimits, MacroRuntime, RuntimeMacroFactory};
 use mtrak_engine::scheduler::TimedEvent;
-use mtrak_midi_io::metadata::TrackerProject;
+use mtrak_midi_io::project_metadata::Project;
 use mtrak_midi_io::smf;
-use mtrak_tui::{App, Code, Key};
+use mtrak_tui::{App, Key, KeyCode};
 
-fn project_with(rows: usize, tracks: usize) -> TrackerProject {
+fn project_with(rows: usize, tracks: usize) -> Project {
     let mut composition = Composition::new();
     {
         let pattern = composition.pattern_mut(PatternId(0)).unwrap();
         pattern.resize_rows(rows).unwrap();
         pattern.resize_tracks(tracks).unwrap();
     }
-    TrackerProject::new(composition)
+    Project::new(composition)
 }
 
 fn note(key: u8) -> MacroCall {
@@ -86,21 +87,16 @@ fn nested_patterns_render_deterministically_with_one_clock() {
     {
         let pattern = composition.pattern_mut(child).unwrap();
         pattern.resize_rows(2).unwrap();
-        pattern.set_call(0, 0, Some(note(72)));
-        pattern.set_call(1, 0, Some(note(74)));
+        pattern.set_value(0, 0, Some(note(72)));
+        pattern.set_value(1, 0, Some(note(74)));
     }
     {
         let parent = composition.pattern_mut(PatternId(0)).unwrap();
         parent.resize_rows(2).unwrap();
-        parent.set_call(
+        parent.set_value(
             0,
             0,
-            Some(MacroCall::new(
-                macro_id::BUILTIN_TRIGGER,
-                child.value(),
-                0,
-                0,
-            )),
+            Some(MacroCall::new(macros::BUILTIN_TRIGGER, child.value(), 0, 0)),
         );
     }
     let first = smf::render_events(&composition, None);
@@ -120,36 +116,26 @@ fn track_local_replacement_stops_the_replaced_child() {
         let pattern = composition.pattern_mut(long).unwrap();
         pattern.resize_rows(4).unwrap();
         for (i, key) in [60u8, 61, 62, 63].iter().enumerate() {
-            pattern.set_call(i, 0, Some(note(*key)));
+            pattern.set_value(i, 0, Some(note(*key)));
         }
     }
     {
         let pattern = composition.pattern_mut(short).unwrap();
         pattern.resize_rows(1).unwrap();
-        pattern.set_call(0, 0, Some(note(70)));
+        pattern.set_value(0, 0, Some(note(70)));
     }
     {
         let parent = composition.pattern_mut(PatternId(0)).unwrap();
         parent.resize_rows(3).unwrap();
-        parent.set_call(
+        parent.set_value(
             0,
             0,
-            Some(MacroCall::new(
-                macro_id::BUILTIN_TRIGGER,
-                long.value(),
-                0,
-                0,
-            )),
+            Some(MacroCall::new(macros::BUILTIN_TRIGGER, long.value(), 0, 0)),
         );
-        parent.set_call(
+        parent.set_value(
             2,
             0,
-            Some(MacroCall::new(
-                macro_id::BUILTIN_TRIGGER,
-                short.value(),
-                0,
-                0,
-            )),
+            Some(MacroCall::new(macros::BUILTIN_TRIGGER, short.value(), 0, 0)),
         );
     }
     let keys: Vec<u8> = notes(&smf::render_events(&composition, None))
@@ -167,8 +153,8 @@ fn project_round_trip_keeps_metadata_without_duplicating_the_fallback() {
     let mut project = project_with(8, 2);
     {
         let pattern = project.composition.pattern_mut(PatternId(0)).unwrap();
-        pattern.set_call(0, 0, Some(note(60)));
-        pattern.set_call(0, 1, Some(MacroCall::new(0x02, 0x06, 0x1A, 0)));
+        pattern.set_value(0, 0, Some(note(60)));
+        pattern.set_value(0, 1, Some(MacroCall::new(0x02, 0x06, 0x1A, 0)));
     }
     project
         .modules
@@ -194,9 +180,9 @@ fn project_round_trip_keeps_metadata_without_duplicating_the_fallback() {
     let restored = loaded.project.composition.pattern(PatternId(0)).unwrap();
     assert_eq!(original.row_count(), restored.row_count());
     assert_eq!(original.track_count(), restored.track_count());
-    assert_eq!(restored.slot(0, 0).unwrap().event, Some(note(60)));
+    assert_eq!(restored.slot(0, 0).unwrap().value, Some(note(60)));
     assert_eq!(
-        restored.slot(0, 1).unwrap().event,
+        restored.slot(0, 1).unwrap().value,
         Some(MacroCall::new(0x02, 0x06, 0x1A, 0))
     );
     assert_eq!(
@@ -224,7 +210,7 @@ fn standard_export_renders_macros_and_needs_no_metadata() {
         .composition
         .pattern_mut(PatternId(0))
         .unwrap()
-        .set_call(0, 0, Some(MacroCall::new(0x41, 77, 0, 0)));
+        .set_value(0, 0, Some(MacroCall::new(0x41, 77, 0, 0)));
 
     let factory = Box::new(RuntimeMacroFactory::new(runtime.clone()));
     let bytes = smf::export_standard(&project.composition, Some(factory)).unwrap();
@@ -248,10 +234,10 @@ fn export_import_export_preserves_playback() {
     let mut project = project_with(8, 2);
     {
         let pattern = project.composition.pattern_mut(PatternId(0)).unwrap();
-        pattern.set_call(0, 0, Some(note(60)));
-        pattern.set_call(1, 0, Some(note(62)));
+        pattern.set_value(0, 0, Some(note(60)));
+        pattern.set_value(1, 0, Some(note(62)));
         pattern.slot_mut(1, 0).unwrap().offset = 3;
-        pattern.set_call(2, 1, Some(MacroCall::new(0x02, 0x07, 0xA1, 0)));
+        pattern.set_value(2, 1, Some(MacroCall::new(0x02, 0x07, 0xA1, 0)));
     }
     let exported = smf::export_standard(&project.composition, None).unwrap();
     let reimported = smf::load(&exported).unwrap();
@@ -290,7 +276,7 @@ fn sandbox_has_no_host_access_and_runaways_are_bounded() {
         .composition
         .pattern_mut(PatternId(0))
         .unwrap()
-        .set_call(0, 0, Some(MacroCall::new(0x41, 0, 0, 0)));
+        .set_value(0, 0, Some(MacroCall::new(0x41, 0, 0, 0)));
     let factory = Box::new(RuntimeMacroFactory::new(sandboxed.clone()));
     assert_eq!(
         notes(&smf::render_events(&project.composition, Some(factory))),
@@ -311,7 +297,7 @@ fn sandbox_has_no_host_access_and_runaways_are_bounded() {
         .composition
         .pattern_mut(PatternId(0))
         .unwrap()
-        .set_call(0, 0, Some(MacroCall::new(0x42, 0, 0, 0)));
+        .set_value(0, 0, Some(MacroCall::new(0x42, 0, 0, 0)));
     let factory = Box::new(RuntimeMacroFactory::new(limited));
     let events = smf::render_events(&runaway.composition, Some(factory));
     assert!(notes(&events).is_empty());
@@ -329,20 +315,20 @@ fn tui_session_edits_notes_and_commands_and_reloads() {
     for c in "bpm 150".chars() {
         app.handle_key(Key::ch(c));
     }
-    app.handle_key(Key::new(Code::Enter));
+    app.handle_key(Key::new(KeyCode::Enter));
     assert_eq!(app.project().composition.bpm(), Bpm::from_int(150).unwrap());
 
     // REC: note entry and step recording in the default chromatic scale.
-    app.handle_key(Key::ctrl(Code::Char('r')));
+    app.handle_key(Key::ctrl(KeyCode::Char('r')));
     app.handle_key(Key::ch('z'));
-    assert_eq!(app.cell_display(0, 0).trim_end(), "00903C64");
+    assert_eq!(app.cell_text(0, 0).trim_end(), "00903C64");
 
     // Pattern management through the command layer.
     app.handle_key(Key::ch(':'));
     for c in "pattern new 4".chars() {
         app.handle_key(Key::ch(c));
     }
-    app.handle_key(Key::new(Code::Enter));
+    app.handle_key(Key::new(KeyCode::Enter));
     assert_eq!(app.current_pattern().value(), 1);
 
     // Save and reload the whole project.
@@ -363,7 +349,7 @@ fn tui_session_edits_notes_and_commands_and_reloads() {
             .unwrap()
             .slot(0, 0)
             .unwrap()
-            .event,
+            .value,
         Some(note(60))
     );
     let _ = std::fs::remove_file(&path);
@@ -408,7 +394,7 @@ fn metadata_decoder_never_panics_on_arbitrary_bytes() {
     let mut state = 0xDEAD_BEEF_CAFE_1234u64;
     for length in 0..512usize {
         let bytes: Vec<u8> = (0..length).map(|_| lcg(&mut state) as u8).collect();
-        let _ = mtrak_midi_io::metadata::decode_project(&bytes);
+        let _ = mtrak_midi_io::project_metadata::decode_project(&bytes);
     }
 }
 
@@ -420,23 +406,8 @@ fn global_settings_survive_a_save_load_cycle() {
 
     let bytes = smf::save_project(&project, None).unwrap();
     let loaded = smf::load(&bytes).unwrap();
-    assert_eq!(
-        loaded
-            .project
-            .composition
-            .effective_settings(PatternId(0))
-            .unwrap()
-            .root,
-        67
-    );
+    assert_eq!(loaded.project.composition.global_settings().root, 67);
     // Settings are composition-global, so a different pattern sees the same value.
-    assert_eq!(
-        loaded
-            .project
-            .composition
-            .effective_settings(child)
-            .unwrap()
-            .root,
-        67
-    );
+    let _ = child;
+    assert_eq!(loaded.project.composition.global_settings().root, 67);
 }

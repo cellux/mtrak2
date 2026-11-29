@@ -16,9 +16,9 @@ use mtrak_core::timing::{Bpm, Ticks};
 use mtrak_engine::macros::MacroFactory;
 use mtrak_engine::scheduler::{Engine, TimedEvent};
 
-use crate::metadata::{
+use crate::project_metadata::{
     assemble_chunks, decode_project, encode_chunks, encode_project, fallback_marker,
-    parse_metadata_chunk, MetadataChunk, MetadataError, TrackerProject,
+    parse_project_chunk, Project, ProjectChunk, ProjectMetadataError,
 };
 
 /// Errors from MIDI file operations.
@@ -32,7 +32,7 @@ pub enum SmfError {
     Invalid(String),
     /// Metadata decoding failed.
     #[error(transparent)]
-    Metadata(#[from] MetadataError),
+    Metadata(#[from] ProjectMetadataError),
     /// The composition could not be assembled.
     #[error("composition error: {0}")]
     Composition(String),
@@ -46,7 +46,7 @@ pub enum SmfError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFile {
     /// The reconstructed project.
-    pub project: TrackerProject,
+    pub project: Project,
     /// Whether authoritative tracker metadata was present.
     pub was_project: bool,
 }
@@ -89,6 +89,8 @@ fn collect_track(events: Vec<TimedEvent>, prefix: Option<Event>) -> Vec<(Ticks, 
 
 /// Writes an SMF from absolute-timed tracks.
 ///
+/// Each entry is an SMF track (a file container), not a pattern track/column.
+///
 /// Each track's events must be in non-decreasing tick order; an `EndOfTrack`
 /// meta-event is appended automatically.
 pub fn write_smf(ppq: u16, tracks: &[Vec<(Ticks, Event)>]) -> Result<Vec<u8>, SmfError> {
@@ -125,7 +127,7 @@ pub fn write_smf(ppq: u16, tracks: &[Vec<(Ticks, Event)>]) -> Result<Vec<u8>, Sm
 /// Saves a tracker project: metadata in a conductor track plus a marked,
 /// rendered fallback that non-tracker software can play.
 pub fn save_project(
-    project: &TrackerProject,
+    project: &Project,
     factory: Option<Box<dyn MacroFactory>>,
 ) -> Result<Vec<u8>, SmfError> {
     let ppq = u16::try_from(project.composition.tpb())
@@ -208,11 +210,11 @@ fn validate_container(bytes: &[u8]) -> Result<(), SmfError> {
 pub fn load(bytes: &[u8]) -> Result<LoadedFile, SmfError> {
     validate_container(bytes)?;
     let smf = Smf::parse(bytes).map_err(|e| SmfError::Parse(e.to_string()))?;
-    let mut chunks: Vec<MetadataChunk> = Vec::new();
+    let mut chunks: Vec<ProjectChunk> = Vec::new();
     for track in &smf.tracks {
         for event in track {
             if let TrackEventKind::Meta(MetaMessage::SequencerSpecific(data)) = event.kind {
-                if let Some(chunk) = parse_metadata_chunk(data) {
+                if let Some(chunk) = parse_project_chunk(data) {
                     chunks.push(chunk);
                 }
             }
@@ -233,7 +235,7 @@ pub fn load(bytes: &[u8]) -> Result<LoadedFile, SmfError> {
 }
 
 /// Imports a standard MIDI file into a fresh tracker project.
-pub fn import_standard(smf: &Smf<'_>) -> Result<TrackerProject, SmfError> {
+pub fn import_standard(smf: &Smf<'_>) -> Result<Project, SmfError> {
     let tpb = match smf.header.timing {
         Timing::Metrical(ppq) => u32::from(ppq.as_int()),
         // SMPTE timing has no exact tick-per-beat equivalent; use a sane default.
@@ -293,12 +295,12 @@ pub fn import_standard(smf: &Smf<'_>) -> Result<TrackerProject, SmfError> {
     // Convert every imported event into a macro call: three-byte messages go
     // through the module-`00` bridge, longer ones through a generated `0x40`
     // dispatcher keyed by exact kind and payload.
-    let mut dispatcher = LongDispatcher::default();
+    let mut long_events = LongEventTable::default();
     let mut calls: Vec<(Ticks, MacroCall)> = Vec::with_capacity(events.len());
     for (tick, event) in &events {
         let call = match short_call(event) {
             Some(call) => call,
-            None => dispatcher.intern(event)?,
+            None => long_events.intern(event)?,
         };
         calls.push((*tick, call));
     }
@@ -328,7 +330,7 @@ pub fn import_standard(smf: &Smf<'_>) -> Result<TrackerProject, SmfError> {
             row_cursor[row] += 1;
             let offset = (tick % u64::from(tick_len)) as u32;
             if let Some(slot) = pattern.slot_mut(row, track) {
-                slot.event = Some(call);
+                slot.value = Some(call);
                 slot.offset = offset;
             }
         }
@@ -348,9 +350,9 @@ pub fn import_standard(smf: &Smf<'_>) -> Result<TrackerProject, SmfError> {
         .map_err(|e| SmfError::Composition(e.to_string()))?;
     composition.set_selected_main_raw(PatternId(0));
 
-    let mut project = TrackerProject::new(composition);
-    if !dispatcher.events.is_empty() {
-        project.modules.insert(0x40, dispatcher.source());
+    let mut project = Project::new(composition);
+    if !long_events.events.is_empty() {
+        project.modules.insert(0x40, long_events.source());
     }
     Ok(project)
 }
@@ -360,14 +362,14 @@ const MAX_LONG_EVENTS: usize = 256;
 
 /// Collects imported events that do not fit in three MIDI bytes.
 #[derive(Default)]
-struct LongDispatcher {
+struct LongEventTable {
     /// The deduplicated events in first-seen order.
     events: Vec<Event>,
     /// Canonical kind-and-payload keys to their dispatch ID.
     index: std::collections::HashMap<Vec<u8>, u8>,
 }
 
-impl LongDispatcher {
+impl LongEventTable {
     /// Returns the dispatch call for `event`, assigning an ID if needed.
     fn intern(&mut self, event: &Event) -> Result<MacroCall, SmfError> {
         let key = canonical_key(event);
@@ -727,7 +729,7 @@ mod tests {
     }
 
     /// Builds a macro factory from a project's authored modules.
-    fn factory_for(project: &TrackerProject) -> Option<Box<dyn MacroFactory>> {
+    fn factory_for(project: &Project) -> Option<Box<dyn MacroFactory>> {
         use mtrak_engine::runtime::{MacroLimits, MacroRuntime, RuntimeMacroFactory};
         let runtime = MacroRuntime::new(MacroLimits::default()).ok()?;
         if let Some(source) = project.modules.get(&0) {
@@ -742,19 +744,19 @@ mod tests {
         Some(Box::new(RuntimeMacroFactory::new(runtime)))
     }
 
-    fn sample_project() -> TrackerProject {
+    fn sample_project() -> Project {
         let mut composition = Composition::new();
         {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(8).unwrap();
             pattern.resize_tracks(2).unwrap();
-            pattern.set_call(0, 0, Some(note_call(60, 0)));
-            pattern.set_call(2, 0, Some(note_call(62, 0)));
+            pattern.set_value(0, 0, Some(note_call(60, 0)));
+            pattern.set_value(2, 0, Some(note_call(62, 0)));
             pattern.slot_mut(1, 0).unwrap().offset = 3;
-            pattern.set_call(0, 1, Some(MacroCall::new(0x00, 0xB0, 7, 64)));
-            pattern.set_call(3, 1, Some(MacroCall::new(0x41, 1, 2, 3)));
+            pattern.set_value(0, 1, Some(MacroCall::new(0x00, 0xB0, 7, 64)));
+            pattern.set_value(3, 1, Some(MacroCall::new(0x41, 1, 2, 3)));
         }
-        TrackerProject::new(composition)
+        Project::new(composition)
     }
 
     #[test]
@@ -772,10 +774,10 @@ mod tests {
         let restored = loaded.project.composition.pattern(PatternId(0)).unwrap();
         assert_eq!(original.row_count(), restored.row_count());
         assert_eq!(original.track_count(), restored.track_count());
-        assert_eq!(restored.slot(0, 0).unwrap().event, Some(note_call(60, 0)));
+        assert_eq!(restored.slot(0, 0).unwrap().value, Some(note_call(60, 0)));
         assert_eq!(restored.slot(1, 0).unwrap().offset, 3);
         assert_eq!(
-            restored.slot(0, 1).unwrap().event,
+            restored.slot(0, 1).unwrap().value,
             Some(MacroCall::new(0x00, 0xB0, 7, 64))
         );
     }
@@ -787,12 +789,12 @@ mod tests {
         {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(2).unwrap();
-            pattern.set_call(0, 0, Some(note_call(60, 0)));
-            pattern.set_call(
+            pattern.set_value(0, 0, Some(note_call(60, 0)));
+            pattern.set_value(
                 1,
                 0,
                 Some(MacroCall::new(
-                    mtrak_core::event::macro_id::BUILTIN_TRIGGER,
+                    mtrak_core::macros::BUILTIN_TRIGGER,
                     child.value(),
                     0,
                     0,
@@ -802,7 +804,7 @@ mod tests {
         {
             let pattern = composition.pattern_mut(child).unwrap();
             pattern.resize_rows(1).unwrap();
-            pattern.set_call(0, 0, Some(note_call(72, 0)));
+            pattern.set_value(0, 0, Some(note_call(72, 0)));
         }
         let bytes = export_standard(&composition, None).unwrap();
         let smf = Smf::parse(&bytes).unwrap();
@@ -811,7 +813,7 @@ mod tests {
         for track in &smf.tracks {
             for event in track {
                 if let TrackEventKind::Meta(MetaMessage::SequencerSpecific(data)) = event.kind {
-                    if parse_metadata_chunk(data).is_some() {
+                    if parse_project_chunk(data).is_some() {
                         has_metadata = true;
                     }
                 }
@@ -951,7 +953,7 @@ mod tests {
         {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(4).unwrap();
-            pattern.set_call(0, 0, Some(MacroCall::new(0x40, 0, 0, 0)));
+            pattern.set_value(0, 0, Some(MacroCall::new(0x40, 0, 0, 0)));
         }
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
         runtime
@@ -1014,7 +1016,7 @@ mod tests {
         assert!(
             restored
                 .iter_slots()
-                .any(|(_, _, slot)| slot.event == Some(MacroCall::new(0x40, 0, 0, 0))),
+                .any(|(_, _, slot)| slot.value == Some(MacroCall::new(0x40, 0, 0, 0))),
             "the Escape must become a dispatcher call"
         );
         assert!(loaded.project.modules.contains_key(&0x40));
@@ -1074,7 +1076,7 @@ mod tests {
         let pattern = loaded.project.composition.pattern(PatternId(0)).unwrap();
         let mut calls: Vec<MacroCall> = pattern
             .iter_slots()
-            .filter_map(|(_, _, slot)| slot.event)
+            .filter_map(|(_, _, slot)| slot.value)
             .collect();
         calls.sort_by_key(|call| call.bytes());
         assert!(calls.contains(&MacroCall::new(0x00, 0x93, 60, 100)));
@@ -1095,7 +1097,7 @@ mod tests {
         let pattern = loaded.project.composition.pattern(PatternId(0)).unwrap();
         let ids: Vec<u8> = pattern
             .iter_slots()
-            .filter_map(|(_, _, slot)| slot.event)
+            .filter_map(|(_, _, slot)| slot.value)
             .filter(|call| call.id == 0x40)
             .map(|call| call.arg1)
             .collect();

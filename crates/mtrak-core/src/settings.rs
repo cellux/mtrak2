@@ -250,8 +250,8 @@ pub struct Settings {
     pub root: u8,
     /// Selected scale.
     pub scale: Scale,
-    /// Modal degree within the scale.
-    pub modal_degree: u8,
+    /// Shift (scale rotation) within the selected scale.
+    pub shift: u8,
 }
 
 impl Default for Settings {
@@ -266,7 +266,7 @@ impl Settings {
         Settings {
             root: 60,
             scale: CHROMATIC_SCALE,
-            modal_degree: 0,
+            shift: 0,
         }
     }
 
@@ -281,7 +281,7 @@ impl Settings {
     /// intervals are the twelve semitones, so chromatic entry uses the same
     /// path and simply adds the degree to the root.
     pub fn degree_to_note(&self, degree: u8) -> u8 {
-        let intervals = self.scale.mode_intervals(self.modal_degree);
+        let intervals = self.scale.mode_intervals(self.shift);
         let offset = if intervals.is_empty() {
             degree as i32
         } else {
@@ -293,10 +293,6 @@ impl Settings {
         clamp_note(self.root as i32 + offset)
     }
 }
-
-/// A fully resolved settings view. Retained as an alias because settings are
-/// global-only now; there is no separate local layer to resolve.
-pub type EffectiveSettings = Settings;
 
 fn clamp_note(note: i32) -> u8 {
     note.clamp(0, 127) as u8
@@ -450,8 +446,8 @@ mod tests {
         assert_eq!(settings.root, 60);
         settings.root = 48;
         assert_eq!(settings.degree_to_note(0), 48);
-        settings.modal_degree = 5;
-        assert_eq!(settings.modal_degree, 5);
+        settings.shift = 5;
+        assert_eq!(settings.shift, 5);
     }
 
     #[test]

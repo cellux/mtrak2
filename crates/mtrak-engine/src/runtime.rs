@@ -21,8 +21,8 @@ use std::rc::Rc;
 use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Thread, ThreadStatus, Value, VmState};
 
 use mtrak_core::composition::PatternId;
-use mtrak_core::event::{macro_id, ChannelKind, ChannelMessage, Event, MacroCall, MetaEvent};
-use mtrak_core::modules::BUILTIN_MODULES;
+use mtrak_core::event::{ChannelKind, ChannelMessage, Event, MacroCall, MetaEvent};
+use mtrak_core::macros as core_macros;
 use mtrak_core::settings::{Scale, Settings};
 use mtrak_core::timing::Ticks;
 
@@ -73,7 +73,7 @@ pub enum MacroError {
 
 /// A project command registered by the setup module.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct RegisteredCommand {
+pub struct ProjectCommand {
     /// The command name (without the leading colon).
     pub name: String,
     /// An optional human-readable description.
@@ -123,7 +123,7 @@ struct Inner {
     cache: HashMap<u8, Value>,
     loading: HashSet<u8>,
     shared: Rc<RefCell<RuntimeState>>,
-    commands: Rc<RefCell<Vec<RegisteredCommand>>>,
+    commands: Rc<RefCell<Vec<ProjectCommand>>>,
     handlers: Rc<RefCell<HashMap<String, Function>>>,
     fuel: Rc<Cell<u64>>,
     limits: MacroLimits,
@@ -142,7 +142,7 @@ struct DisplayKey {
     seed: u64,
     root: u8,
     scale: u16,
-    modal_degree: u8,
+    shift: u8,
 }
 
 /// The read-only context handed to a `display` function.
@@ -187,7 +187,7 @@ impl MacroRuntime {
         let lua = Lua::new();
         lua.set_memory_limit(limits.memory_bytes)?;
         let mut sources = HashMap::new();
-        for (id, source) in BUILTIN_MODULES {
+        for (id, source) in core_macros::BUILTIN_MODULES {
             sources.insert(*id, (*source).to_string());
         }
         let inner = Inner {
@@ -234,7 +234,7 @@ impl MacroRuntime {
     ///
     /// The module is evaluated immediately so syntax errors surface at load.
     pub fn load_module(&self, id: u8, source: &str) -> Result<(), MacroError> {
-        if !macro_id::is_user(id) {
+        if !core_macros::is_user(id) {
             return Err(MacroError::NotUserMacro(id));
         }
         self.set_module_source(id, source);
@@ -245,12 +245,12 @@ impl MacroRuntime {
     /// perform one-time side effects. Its returned value is cached for
     /// `require(0x00)`.
     pub fn run_setup(&self, source: &str) -> Result<(), MacroError> {
-        self.set_module_source(macro_id::SETUP, source);
+        self.set_module_source(core_macros::SETUP, source);
         ensure_module(
             &self.lua,
             &self.inner,
             &self.compiler,
-            macro_id::SETUP,
+            core_macros::SETUP,
             true,
         )
         .map(|_| ())
@@ -282,14 +282,14 @@ impl MacroRuntime {
             ids
         };
         for id in ids {
-            let allow_register = id == macro_id::SETUP;
+            let allow_register = id == core_macros::SETUP;
             ensure_module(&self.lua, &self.inner, &self.compiler, id, allow_register)?;
         }
         Ok(())
     }
 
     /// The commands registered by the setup module.
-    pub fn commands(&self) -> Vec<RegisteredCommand> {
+    pub fn commands(&self) -> Vec<ProjectCommand> {
         self.inner.borrow().commands.borrow().clone()
     }
 
@@ -306,9 +306,9 @@ impl MacroRuntime {
     /// Creates a macro coroutine for a built-in, setup/bridge, or user call.
     pub fn create_macro(&self, call: MacroCall) -> Result<Box<dyn Macro>, MacroError> {
         let id = call.id;
-        let setup = id == macro_id::SETUP;
-        let defined_builtin = macro_id::is_defined_builtin(id);
-        if !setup && !defined_builtin && !macro_id::is_user(id) {
+        let setup = id == core_macros::SETUP;
+        let defined_builtin = core_macros::is_defined_builtin(id);
+        if !setup && !defined_builtin && !core_macros::is_user(id) {
             return Err(MacroError::UndefinedMacro(id));
         }
         let has_source = self.inner.borrow().sources.contains_key(&id);
@@ -382,7 +382,7 @@ impl MacroRuntime {
             seed: ctx.seed,
             root: ctx.settings.root,
             scale: ctx.settings.scale.mask(),
-            modal_degree: ctx.settings.modal_degree,
+            shift: ctx.settings.shift,
         };
         if let Some(cached) = self.inner.borrow().display_cache.get(&key).cloned() {
             return cached;
@@ -397,8 +397,8 @@ impl MacroRuntime {
 
     fn display_uncached(&self, call: MacroCall, ctx: DisplayCtx) -> DisplayResult {
         let id = call.id;
-        let setup = id == macro_id::SETUP;
-        if !setup && !macro_id::is_user(id) && !macro_id::is_defined_builtin(id) {
+        let setup = id == core_macros::SETUP;
+        if !setup && !core_macros::is_user(id) && !core_macros::is_defined_builtin(id) {
             return DisplayResult::Error;
         }
         let has_source = self.inner.borrow().sources.contains_key(&id);
@@ -752,7 +752,7 @@ fn install_api(
                 }
                 commands
                     .borrow_mut()
-                    .push(RegisteredCommand { name, description });
+                    .push(ProjectCommand { name, description });
                 Ok(())
             })?,
         )?;
@@ -905,7 +905,7 @@ fn context_table(
     let s = lua.create_table()?;
     s.set("root", i64::from(settings.root))?;
     s.set("scale", i64::from(settings.scale.mask()))?;
-    s.set("modal_degree", i64::from(settings.modal_degree))?;
+    s.set("shift", i64::from(settings.shift))?;
     context.set("settings", s)?;
     Ok(context)
 }
@@ -1028,7 +1028,7 @@ fn read_setting(settings: Settings, name: &str) -> Value {
     match name {
         "root" => Value::Integer(i64::from(settings.root)),
         "scale" => Value::Integer(i64::from(settings.scale.mask())),
-        "modal_degree" | "mode" => Value::Integer(i64::from(settings.modal_degree)),
+        "shift" => Value::Integer(i64::from(settings.shift)),
         _ => Value::Nil,
     }
 }
@@ -1037,7 +1037,7 @@ fn setting_change(name: &str, value: &Value) -> Option<SettingChange> {
     Some(match name {
         "root" => SettingChange::Root(value.as_integer()? as u8),
         "scale" => SettingChange::Scale(value.as_integer()? as u16),
-        "modal_degree" | "mode" => SettingChange::ModalDegree(value.as_integer()? as u8),
+        "shift" => SettingChange::Shift(value.as_integer()? as u8),
         _ => return None,
     })
 }
@@ -1047,7 +1047,7 @@ pub fn apply_change(settings: &mut Settings, change: &SettingChange) {
     match change {
         SettingChange::Root(value) => settings.root = *value,
         SettingChange::Scale(mask) => settings.scale = Scale::from_mask(*mask),
-        SettingChange::ModalDegree(value) => settings.modal_degree = *value,
+        SettingChange::Shift(value) => settings.shift = *value,
     }
 }
 
@@ -1461,13 +1461,13 @@ mod tests {
         {
             let p = composition.pattern_mut(child).unwrap();
             p.resize_rows(1).unwrap();
-            p.set_call(0, 0, Some(MacroCall::new(0x00, 0x90, 72, 100)));
+            p.set_value(0, 0, Some(MacroCall::new(0x00, 0x90, 72, 100)));
         }
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
             p.resize_rows(2).unwrap();
-            p.set_call(0, 0, Some(MacroCall::new(1, child.value(), 0, 0)));
-            p.set_call(1, 0, Some(MacroCall::new(2, 240, 0, 0)));
+            p.set_value(0, 0, Some(MacroCall::new(1, child.value(), 0, 0)));
+            p.set_value(1, 0, Some(MacroCall::new(2, 240, 0, 0)));
         }
         let engine = run(composition, &runtime);
         assert!(notes(&engine).iter().any(|(_, _, key)| *key == 72));
@@ -1544,9 +1544,7 @@ mod tests {
     #[test]
     fn default_module_template_compiles_and_loads() {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
-        runtime
-            .run_setup(mtrak_core::modules::MODULE_TEMPLATE)
-            .unwrap();
+        runtime.run_setup(core_macros::MODULE_TEMPLATE).unwrap();
         let value = runtime.module_value(0).expect("the template must cache");
         assert!(matches!(value, Value::Table(_)));
     }
@@ -1582,7 +1580,7 @@ mod tests {
         let p = composition.pattern_mut(PatternId(0)).unwrap();
         p.resize_rows(8).unwrap();
         p.resize_tracks(2).unwrap();
-        p.set_call(0, 0, Some(call));
+        p.set_value(0, 0, Some(call));
         composition
     }
 

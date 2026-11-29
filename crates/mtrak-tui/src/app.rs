@@ -1,4 +1,4 @@
-//! Application state: workspaces, the pattern grid, the Code editor, the
+//! Application state: screens, the pattern grid, the Code editor, the
 //! chooser, the command layer, and playback. This is terminal-independent so it
 //! can be fully unit-tested; [`crate::ui`] only draws it and feeds it keys.
 
@@ -8,10 +8,8 @@ use std::time::Duration;
 
 use mtrak_core::composition::{Composition, Pattern, PatternId, Slot};
 use mtrak_core::event::{ChannelKind, ChannelMessage, Event, MacroCall};
-use mtrak_core::modules::{
-    builtin_module, is_builtin_module, MODULE_TEMPLATE, USER_MODULE_TEMPLATE,
-};
-use mtrak_core::settings::EffectiveSettings;
+use mtrak_core::macros::{builtin_source, is_builtin, MODULE_TEMPLATE, USER_MODULE_TEMPLATE};
+use mtrak_core::settings::Settings;
 use mtrak_core::timing::{row_ticks, Bpm};
 use mtrak_engine::macros::MacroFactory;
 use mtrak_engine::runtime::{DisplayCtx, DisplayResult};
@@ -23,12 +21,12 @@ use crate::chooser::{Chooser, ChooserKind};
 use crate::clipboard::{destination_edit, NibbleClipboard};
 use crate::code::CodeEditor;
 use crate::command::{self, Command, ScaleArgs, SeedArg};
-use crate::edit::{CellEdit, EVENT_NIBBLES, OFFSET_NIBBLES};
-use crate::key::{self, Action, Code, Key};
+use crate::edit::{CellEdit, OFFSET_NIBBLES, VALUE_NIBBLES};
+use crate::key::{self, Action, Key, KeyCode};
 use crate::line::LineEditor;
 use crate::undo::UndoStack;
 
-/// A top-level workspace.
+/// A top-level screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     /// `F1` — the help placeholder.
@@ -118,15 +116,7 @@ struct PathCompletion {
     selected: usize,
 }
 
-/// A project command registered by the setup module. It is TUI-only and is
-/// never serialized into an exported file.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ProjectCommand {
-    /// The command name (without the leading colon).
-    pub name: String,
-    /// An optional description.
-    pub description: Option<String>,
-}
+pub use mtrak_engine::runtime::ProjectCommand;
 
 /// How the brush width cycles (measured in nibbles).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -314,7 +304,7 @@ pub enum ChooserClipboard {
 }
 
 /// Provides a fresh macro factory for rendering (e.g. a Fennel runtime).
-pub trait MacroSource {
+pub trait MacroHost {
     /// Builds a macro factory, or `None` when there are no macros.
     fn factory(&self) -> Option<Box<dyn MacroFactory>>;
     /// Rebuilds the runtime from `modules`, returning registered commands.
@@ -328,7 +318,7 @@ pub trait MacroSource {
 
 /// The whole application state.
 pub struct App {
-    project: mtrak_midi_io::TrackerProject,
+    project: mtrak_midi_io::Project,
     screen: Screen,
     mode: Mode,
     previous_mode: Mode,
@@ -337,7 +327,7 @@ pub struct App {
     command_failed: bool,
     path_completion: Option<PathCompletion>,
 
-    // Pattern workspace.
+    // Pattern screen.
     current: PatternId,
     row: usize,
     track: usize,
@@ -355,7 +345,7 @@ pub struct App {
     pattern_undo: HashMap<PatternId, UndoStack<Pattern>>,
     pattern_struct_undo: UndoStack<Composition>,
 
-    // Code workspace.
+    // Code screen.
     module_id: u8,
     code: CodeEditor,
     code_scroll: usize,
@@ -371,7 +361,7 @@ pub struct App {
 
     // External services.
     midi: Option<OutputManager<Box<dyn MidiBackend>>>,
-    macro_source: Option<Box<dyn MacroSource>>,
+    macro_host: Option<Box<dyn MacroHost>>,
     project_commands: Vec<ProjectCommand>,
     macros_dirty: bool,
 
@@ -388,7 +378,7 @@ pub struct App {
     play_tick: u64,
     play_micros: f64,
     play_start_row: usize,
-    play_current_row: usize,
+    playhead: usize,
     /// Absolute tick where the pattern ends; playback stops there even if the
     /// last rows contain no events.
     play_end_tick: u64,
@@ -398,7 +388,7 @@ pub struct App {
 
 impl App {
     /// Creates an app around a project.
-    pub fn new(project: mtrak_midi_io::TrackerProject) -> Self {
+    pub fn new(project: mtrak_midi_io::Project) -> Self {
         let current = project.composition.selected_main();
         let module_id = 0u8;
         let code = CodeEditor::from_text(&module_source(&project, module_id).unwrap_or_default());
@@ -435,7 +425,7 @@ impl App {
             chooser_clipboard: None,
             browser: None,
             midi: None,
-            macro_source: None,
+            macro_host: None,
             project_commands: Vec::new(),
             macros_dirty: true,
             path: None,
@@ -448,14 +438,14 @@ impl App {
             play_tick: 0,
             play_micros: 0.0,
             play_start_row: 0,
-            play_current_row: 0,
+            playhead: 0,
             play_end_tick: 0,
             command_pause: None,
         }
     }
 
     /// The current project.
-    pub fn project(&self) -> &mtrak_midi_io::TrackerProject {
+    pub fn project(&self) -> &mtrak_midi_io::Project {
         &self.project
     }
 
@@ -464,7 +454,7 @@ impl App {
         self.project_revision
     }
 
-    /// The active workspace.
+    /// The active screen.
     pub fn screen(&self) -> Screen {
         self.screen
     }
@@ -522,8 +512,8 @@ impl App {
     }
 
     /// The highlighted playback row.
-    pub fn play_row(&self) -> usize {
-        self.play_current_row
+    pub fn playhead_row(&self) -> usize {
+        self.playhead
     }
 
     /// The playback start row.
@@ -560,8 +550,8 @@ impl App {
     }
 
     /// Installs the macro source used for rendering.
-    pub fn set_macro_source(&mut self, source: Box<dyn MacroSource>) {
-        self.macro_source = Some(source);
+    pub fn set_macro_host(&mut self, source: Box<dyn MacroHost>) {
+        self.macro_host = Some(source);
         self.macros_dirty = true;
     }
 
@@ -575,13 +565,13 @@ impl App {
         self.path.as_deref()
     }
 
-    /// The filesystem browser, once the F2 workspace has been opened.
+    /// The filesystem browser, once the F2 screen has been opened.
     pub fn browser(&self) -> Option<&Browser> {
         self.browser.as_ref()
     }
 
     /// The composition-global settings.
-    pub fn effective_settings(&self) -> EffectiveSettings {
+    pub fn settings(&self) -> Settings {
         *self.project.composition.global_settings()
     }
 
@@ -590,9 +580,9 @@ impl App {
     /// The number of nibbles in one cell (event, plus offset when visible).
     pub fn nibbles_per_cell(&self) -> usize {
         if self.offsets_visible {
-            EVENT_NIBBLES + OFFSET_NIBBLES
+            VALUE_NIBBLES + OFFSET_NIBBLES
         } else {
-            EVENT_NIBBLES
+            VALUE_NIBBLES
         }
     }
 
@@ -791,11 +781,11 @@ impl App {
     /// bytes when it has no display, or a fire-marker sentinel when the result
     /// is invalid. The active edit buffer is rendered from its nibbles so
     /// editing stays responsive and distinguishes blank from zero nibbles.
-    pub fn cell_display(&self, row: usize, track: usize) -> String {
+    pub fn cell_text(&self, row: usize, track: usize) -> String {
         if let Some(edit) = &self.edit {
             if edit.row == row && edit.track == track {
                 return render_cell(
-                    &edit.event_text(),
+                    &edit.value_text(),
                     Some(&edit.offset_text()),
                     self.offsets_visible,
                 );
@@ -804,7 +794,7 @@ impl App {
         let Some(slot) = self.pattern().slot(row, track) else {
             return render_cell("········", Some("0000"), self.offsets_visible);
         };
-        let field = match slot.event {
+        let field = match slot.value {
             None => "········".to_string(),
             Some(call) => self.render_call(row, track, call),
         };
@@ -815,7 +805,7 @@ impl App {
     /// The eight-cell event field for one committed macro call.
     fn render_call(&self, row: usize, track: usize, call: MacroCall) -> String {
         let id = format!("{:02X}", call.id);
-        let args = match self.macro_source.as_ref() {
+        let args = match self.macro_host.as_ref() {
             Some(source) => {
                 let tick = self
                     .pattern()
@@ -907,7 +897,7 @@ impl App {
 
     /// Applies a navigation or editing action.
     pub fn apply(&mut self, action: Action) {
-        // Workspace-independent actions.
+        // Screen-independent actions.
         match action {
             Action::HelpScreen => return self.switch_screen(Screen::Help),
             Action::FileBrowserScreen => return self.switch_screen(Screen::Browser),
@@ -1133,7 +1123,7 @@ impl App {
             | Action::AllNotesOff => {}
         }
         if self.mode.follows_playback() && self.playing {
-            self.row = self.play_current_row.min(rows.saturating_sub(1));
+            self.row = self.playhead.min(rows.saturating_sub(1));
             self.selection = None;
         }
     }
@@ -1281,7 +1271,7 @@ impl App {
     }
 
     fn commit_edit(&mut self, edit: CellEdit) {
-        let event = edit.finalize_call();
+        let event = edit.finalize_value();
         let row_ticks =
             row_ticks(self.project.composition.tpb(), self.pattern().lpb()).unwrap_or(1);
         let existing_offset = self
@@ -1300,8 +1290,8 @@ impl App {
             .pattern_mut(self.current)
             .and_then(|pattern| pattern.slot_mut(edit.row, edit.track))
         {
-            slot.event = event;
-            slot.offset = if slot.event.is_none() { 0 } else { offset };
+            slot.value = event;
+            slot.offset = if slot.value.is_none() { 0 } else { offset };
         }
     }
 
@@ -1327,17 +1317,17 @@ impl App {
             (edit.row, edit.track, edit.offset_visible, self.nibble)
         };
         // Attempt immediate conversion into the committed slot.
-        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_call()) {
+        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_value()) {
             if let Some(slot) = self
                 .project
                 .composition
                 .pattern_mut(self.current)
                 .and_then(|pattern| pattern.slot_mut(row, track))
             {
-                slot.event = Some(event);
+                slot.value = Some(event);
             }
         }
-        if offset_visible && nibble >= EVENT_NIBBLES {
+        if offset_visible && nibble >= VALUE_NIBBLES {
             let row_ticks =
                 row_ticks(self.project.composition.tpb(), self.pattern().lpb()).unwrap_or(1);
             let valid = self
@@ -1468,17 +1458,17 @@ impl App {
         if let Some(edit) = self.edit.as_mut() {
             edit.clear_nibble(index);
         }
-        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_call()) {
+        if let Some(event) = self.edit.as_ref().and_then(|edit| edit.try_value()) {
             if let Some(slot) = self
                 .project
                 .composition
                 .pattern_mut(self.current)
                 .and_then(|pattern| pattern.slot_mut(row, track))
             {
-                slot.event = Some(event);
+                slot.value = Some(event);
             }
         }
-        if offset_visible && index >= EVENT_NIBBLES {
+        if offset_visible && index >= VALUE_NIBBLES {
             let row_ticks =
                 row_ticks(self.project.composition.tpb(), self.pattern().lpb()).unwrap_or(1);
             let valid = self
@@ -1590,20 +1580,20 @@ impl App {
                 let mut edit = CellEdit::from_slot(row, track, slot, offsets_visible);
                 for col in sel_left..=sel_right {
                     let nibble = col - cell_start;
-                    if nibble < EVENT_NIBBLES {
-                        edit.event[nibble] = Some(0);
+                    if nibble < VALUE_NIBBLES {
+                        edit.value[nibble] = Some(0);
                     } else if offsets_visible {
-                        edit.offset[nibble - EVENT_NIBBLES] = Some(0);
+                        edit.offset[nibble - VALUE_NIBBLES] = Some(0);
                     }
                 }
-                let event = edit.finalize_call();
+                let event = edit.finalize_value();
                 let offset = if offsets_visible {
                     edit.finalize_offset(row_ticks)
                 } else {
                     slot.offset
                 };
-                slot.event = event;
-                slot.offset = if slot.event.is_none() { 0 } else { offset };
+                slot.value = event;
+                slot.offset = if slot.value.is_none() { 0 } else { offset };
             }
         }
     }
@@ -1711,7 +1701,7 @@ impl App {
             .pattern_mut(self.current)
             .expect("current pattern");
         for ((row, track), edit) in writes {
-            let event = edit.finalize_call();
+            let event = edit.finalize_value();
             let existing = pattern
                 .slot(row, track)
                 .map(|slot| slot.offset)
@@ -1722,8 +1712,8 @@ impl App {
                 existing
             };
             if let Some(slot) = pattern.slot_mut(row, track) {
-                slot.event = event;
-                slot.offset = if slot.event.is_none() { 0 } else { offset };
+                slot.value = event;
+                slot.offset = if slot.value.is_none() { 0 } else { offset };
             }
         }
         self.after_pattern_change();
@@ -1814,7 +1804,7 @@ impl App {
 
     /// Resolves a keyboard character to a MIDI note in the selected scale.
     fn note_for_key(&self, c: char) -> Option<u8> {
-        let settings = self.effective_settings();
+        let settings = self.settings();
         let mapping = if settings.is_chromatic() {
             chromatic_map()
         } else {
@@ -1840,7 +1830,7 @@ impl App {
             .pattern_mut(self.current)
             .and_then(|pattern| pattern.slot_mut(self.row, self.track))
         {
-            slot.event = Some(call);
+            slot.value = Some(call);
             slot.offset = 0;
         }
         self.dirty = true;
@@ -1853,7 +1843,7 @@ impl App {
     /// Writes one live-REC note at the current playhead position.
     fn record_live(&mut self, note: u8, channel: u8, velocity: u8) {
         let (rows, _) = self.pattern_geometry();
-        let row = self.play_current_row.min(rows.saturating_sub(1));
+        let row = self.playhead.min(rows.saturating_sub(1));
         let row_len = row_ticks(self.project.composition.tpb(), self.pattern().lpb()).unwrap_or(1);
         let row_start = row as u64 * row_len as u64;
         let offset = self.play_tick.saturating_sub(row_start).min(row_len as u64) as u32;
@@ -1868,7 +1858,7 @@ impl App {
             .pattern_mut(self.current)
             .and_then(|pattern| pattern.slot_mut(row, self.track))
         {
-            slot.event = Some(call);
+            slot.value = Some(call);
             slot.offset = offset;
         }
         self.dirty = true;
@@ -1909,7 +1899,7 @@ impl App {
                 continue;
             };
             // Only module-`00` raw-MIDI calls supply note defaults.
-            let Some(call) = slot.event else {
+            let Some(call) = slot.value else {
                 continue;
             };
             if call.id != 0x00 || !(0x80..=0xEF).contains(&call.arg1) {
@@ -2087,7 +2077,7 @@ impl App {
         self.mode = mode;
         if mode.follows_playback() && self.playing {
             let (rows, _) = self.pattern_geometry();
-            self.row = self.play_current_row.min(rows.saturating_sub(1));
+            self.row = self.playhead.min(rows.saturating_sub(1));
         }
     }
 
@@ -2101,7 +2091,7 @@ impl App {
             tick: self.play_tick,
             micros: self.play_micros,
             start_row: self.play_start_row,
-            current_row: self.play_current_row,
+            current_row: self.playhead,
         });
         self.playing = false;
     }
@@ -2114,7 +2104,7 @@ impl App {
         self.play_tick = paused.tick;
         self.play_micros = paused.micros;
         self.play_start_row = paused.start_row;
-        self.play_current_row = paused.current_row;
+        self.playhead = paused.current_row;
         let tpb = self.project.composition.tpb();
         let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
         self.play_end_tick = self.pattern().row_count() as u64 * row_len;
@@ -2127,7 +2117,7 @@ impl App {
         self.playing = true;
         if self.mode.follows_playback() {
             let (rows, _) = self.pattern_geometry();
-            self.row = self.play_current_row.min(rows.saturating_sub(1));
+            self.row = self.playhead.min(rows.saturating_sub(1));
         }
     }
 
@@ -2192,8 +2182,8 @@ impl App {
                 self.project.composition.global_settings_mut().root = midi;
             }
             Command::Scale(args) => return self.execute_scale(args),
-            Command::Mode(value) => {
-                self.project.composition.global_settings_mut().modal_degree = value as u8;
+            Command::Shift(value) => {
+                self.project.composition.global_settings_mut().shift = value as u8;
             }
             Command::Rows(value) => {
                 self.sync_edit();
@@ -2290,7 +2280,7 @@ impl App {
             },
             Command::Help => {
                 self.set_message(
-                    "read write export bpm tpb lpb root scale mode rows tracks pattern port step transpose seed"
+                    "read write export bpm tpb lpb root scale shift rows tracks pattern port step transpose seed"
                         .to_string(),
                     false,
                 );
@@ -2333,8 +2323,8 @@ impl App {
                 .ok_or_else(|| format!("invalid note: {note}"))?;
             self.project.composition.global_settings_mut().root = midi;
         }
-        if let Some(mode) = args.mode {
-            self.project.composition.global_settings_mut().modal_degree = mode as u8;
+        if let Some(shift) = args.shift {
+            self.project.composition.global_settings_mut().shift = shift as u8;
         }
         if args.list {
             let mut names: Vec<String> = mtrak_core::settings::BUILTIN_SCALES
@@ -2429,7 +2419,7 @@ impl App {
         self.message = Some(Message { text, is_error });
     }
 
-    // --- Workspaces -----------------------------------------------------------
+    // --- Screens -----------------------------------------------------------
 
     fn switch_screen(&mut self, screen: Screen) {
         if self.screen == Screen::Pattern {
@@ -2446,7 +2436,7 @@ impl App {
 
     /// Creates the browser on first use, anchored at the loaded file's parent
     /// or the process current directory, and keeps the process cwd on the
-    /// displayed directory whenever the workspace is entered.
+    /// displayed directory whenever the screen is entered.
     fn ensure_browser(&mut self) {
         if let Some(browser) = self.browser.as_ref() {
             let dir = browser.directory().to_path_buf();
@@ -2545,7 +2535,7 @@ impl App {
 
     /// Whether a module is a read-only built-in.
     pub fn module_readonly(&self, id: u8) -> bool {
-        is_builtin_module(id) && builtin_module(id).is_some()
+        is_builtin(id) && builtin_source(id).is_some()
     }
 
     /// Whether a module cell is selectable (defined built-in, setup, or user).
@@ -2553,8 +2543,8 @@ impl App {
         if id == 0 {
             return true;
         }
-        if is_builtin_module(id) {
-            return builtin_module(id).is_some();
+        if is_builtin(id) {
+            return builtin_source(id).is_some();
         }
         // Every `0x40`–`0xFF` ID is a user module slot.
         true
@@ -2801,7 +2791,7 @@ impl App {
     /// Validates and reloads the project macro runtime.
     pub fn reload_macros(&mut self) {
         self.sync_module_text();
-        match self.macro_source.as_mut() {
+        match self.macro_host.as_mut() {
             Some(source) => match source.reload(&self.project.modules) {
                 Ok(commands) => {
                     self.project_commands = commands;
@@ -2823,7 +2813,7 @@ impl App {
             return Ok(());
         }
         self.sync_module_text();
-        match self.macro_source.as_mut() {
+        match self.macro_host.as_mut() {
             Some(source) => {
                 let commands = source.reload(&self.project.modules)?;
                 self.project_commands = commands;
@@ -2840,7 +2830,7 @@ impl App {
     // --- REPL support --------------------------------------------------------
 
     /// Mutable access to the project for REPL host operations.
-    pub fn repl_project_mut(&mut self) -> &mut mtrak_midi_io::TrackerProject {
+    pub fn repl_project_mut(&mut self) -> &mut mtrak_midi_io::Project {
         &mut self.project
     }
 
@@ -2921,7 +2911,7 @@ impl App {
         }
         let mut modules = self.project.modules.clone();
         modules.insert(id, source.clone());
-        let commands = match self.macro_source.as_mut() {
+        let commands = match self.macro_host.as_mut() {
             Some(source) => source.reload(&modules)?,
             None => return Err("no macro runtime is available".to_string()),
         };
@@ -2942,7 +2932,7 @@ impl App {
         if let Some(conflict) = self.repl_editor_conflict(self.module_id) {
             return Err(conflict);
         }
-        let commands = match self.macro_source.as_mut() {
+        let commands = match self.macro_host.as_mut() {
             Some(source) => source.reload(&self.project.modules)?,
             None => return Err("no macro runtime is available".to_string()),
         };
@@ -2956,7 +2946,7 @@ impl App {
         &mut self,
         modules: &std::collections::BTreeMap<u8, String>,
     ) -> Result<Vec<ProjectCommand>, String> {
-        match self.macro_source.as_mut() {
+        match self.macro_host.as_mut() {
             Some(source) => source.reload(modules),
             None => Err("no macro runtime is available".to_string()),
         }
@@ -2979,7 +2969,7 @@ impl App {
         let requested = self.resolve_path(path)?;
         let path = self.canonical_output_path(&requested)?;
         self.ensure_macros()?;
-        let factory = self.macro_source.as_ref().and_then(|s| s.factory());
+        let factory = self.macro_host.as_ref().and_then(|s| s.factory());
         let bytes =
             mtrak_midi_io::smf::save_project(&self.project, factory).map_err(|e| e.to_string())?;
         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -3017,7 +3007,7 @@ impl App {
     pub fn export(&mut self, path: Option<String>) -> Result<(), String> {
         let path = self.resolve_path(path)?;
         self.ensure_macros()?;
-        let factory = self.macro_source.as_ref().and_then(|s| s.factory());
+        let factory = self.macro_host.as_ref().and_then(|s| s.factory());
         let bytes = mtrak_midi_io::smf::export_standard(&self.project.composition, factory)
             .map_err(|e| e.to_string())?;
         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -3077,7 +3067,7 @@ impl App {
 
     /// Renders the current main pattern to timestamped events.
     pub fn render(&self) -> Vec<TimedEvent> {
-        let factory = self.macro_source.as_ref().and_then(|s| s.factory());
+        let factory = self.macro_host.as_ref().and_then(|s| s.factory());
         mtrak_midi_io::smf::render_events(&self.project.composition, factory)
     }
 
@@ -3107,7 +3097,7 @@ impl App {
         let base = start_row as u64 * row_len;
         self.play_end_tick = self.pattern().row_count() as u64 * row_len;
         self.play_tick = base;
-        self.play_current_row = start_row;
+        self.playhead = start_row;
         self.play_next = events
             .iter()
             .position(|e| e.tick >= base)
@@ -3129,7 +3119,7 @@ impl App {
     pub fn stop_playback(&mut self) {
         let follow = self.mode.follows_playback();
         let (rows, _) = self.pattern_geometry();
-        let stopping_row = self.play_current_row.min(rows.saturating_sub(1));
+        let stopping_row = self.playhead.min(rows.saturating_sub(1));
         self.playing = false;
         self.play_events.clear();
         self.play_next = 0;
@@ -3237,10 +3227,10 @@ impl App {
             self.send(&event);
         }
         let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
-        self.play_current_row = (self.play_tick / row_len) as usize;
+        self.playhead = (self.play_tick / row_len) as usize;
         if self.mode.follows_playback() {
             let (rows, _) = self.pattern_geometry();
-            self.row = self.play_current_row.min(rows.saturating_sub(1));
+            self.row = self.playhead.min(rows.saturating_sub(1));
         }
         // Stop at the end of the pattern, not when the last event has been
         // sent: trailing empty rows still belong to the pattern. A longer child
@@ -3254,14 +3244,14 @@ impl App {
 
     // --- Key dispatch ---------------------------------------------------------
 
-    /// Handles a key press according to the current mode and workspace.
+    /// Handles a key press according to the current mode and screen.
     pub fn handle_key(&mut self, key: Key) {
-        // Silence is a panic button: available in every workspace and mode.
-        if key.alt && key.code == Code::Char('.') {
+        // Silence is a panic button: available in every screen and mode.
+        if key.alt && key.code == KeyCode::Char('.') {
             return self.all_notes_off();
         }
         // Esc stops active playback before any context-sensitive cancel.
-        if key.code == Code::Esc && !key.ctrl && !key.alt && !key.shift && self.playing {
+        if key.code == KeyCode::Esc && !key.ctrl && !key.alt && !key.shift && self.playing {
             return self.stop_playback_and_release();
         }
         match self.mode {
@@ -3269,20 +3259,20 @@ impl App {
             Mode::Chooser => return self.handle_chooser_key(key),
             _ => {}
         }
-        if let Code::Function(1) = key.code {
+        if let KeyCode::Function(1) = key.code {
             return self.switch_screen(Screen::Help);
         }
-        if let Code::Function(2) = key.code {
+        if let KeyCode::Function(2) = key.code {
             return self.switch_screen(Screen::Browser);
         }
-        if let Code::Function(3) = key.code {
+        if let KeyCode::Function(3) = key.code {
             return self.switch_screen(Screen::Pattern);
         }
-        if let Code::Function(4) = key.code {
+        if let KeyCode::Function(4) = key.code {
             return self.switch_screen(Screen::Code);
         }
-        // Quitting is global to every workspace.
-        if key.ctrl && key.code == Code::Char('q') {
+        // Quitting is global to every screen.
+        if key.ctrl && key.code == KeyCode::Char('q') {
             return self.apply(Action::Quit);
         }
         match self.screen {
@@ -3296,7 +3286,7 @@ impl App {
     fn handle_browser_key(&mut self, key: Key) {
         let plain = !key.ctrl && !key.alt && !key.shift;
         match key.code {
-            Code::Esc if plain => {
+            KeyCode::Esc if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     if browser.filter_is_empty() {
                         return;
@@ -3305,64 +3295,64 @@ impl App {
                 }
                 return;
             }
-            Code::Left if plain => return self.browser_go_parent(),
-            Code::Right if plain => return self.browser_enter_dir(),
-            Code::Enter if !key.ctrl && !key.alt => return self.browser_open_selected(),
-            Code::Up if plain => {
+            KeyCode::Left if plain => return self.browser_go_parent(),
+            KeyCode::Right if plain => return self.browser_enter_dir(),
+            KeyCode::Enter if !key.ctrl && !key.alt => return self.browser_open_selected(),
+            KeyCode::Up if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.move_selection(-1);
                 }
                 return;
             }
-            Code::Down if plain => {
+            KeyCode::Down if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.move_selection(1);
                 }
                 return;
             }
-            Code::PageUp if plain => {
+            KeyCode::PageUp if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.move_selection(-10);
                 }
                 return;
             }
-            Code::PageDown if plain => {
+            KeyCode::PageDown if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.move_selection(10);
                 }
                 return;
             }
-            Code::Home if plain => {
+            KeyCode::Home if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.select_first_visible();
                 }
                 return;
             }
-            Code::End if plain => {
+            KeyCode::End if plain => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.move_selection(isize::MAX);
                 }
                 return;
             }
-            Code::Backspace if key.alt => {
+            KeyCode::Backspace if key.alt => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.kill_word_filter();
                 }
                 return;
             }
-            Code::Char('h') if key.ctrl && key.alt => {
+            KeyCode::Char('h') if key.ctrl && key.alt => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.kill_word_filter();
                 }
                 return;
             }
-            Code::Backspace if !key.ctrl => {
+            KeyCode::Backspace if !key.ctrl => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.backspace_filter();
                 }
                 return;
             }
-            Code::Char(':') if plain => {
+            KeyCode::Char(':') if plain => {
                 if self.browser.as_ref().is_some_and(Browser::filter_is_empty) {
                     return self.enter_command_mode();
                 }
@@ -3371,7 +3361,7 @@ impl App {
                 }
                 return;
             }
-            Code::Char(c) if !key.ctrl && !key.alt => {
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.push_filter(c);
                 }
@@ -3424,7 +3414,7 @@ impl App {
 
     fn handle_pattern_key(&mut self, key: Key) {
         if matches!(self.mode, Mode::Play | Mode::Rec) {
-            if let Code::Char(c) = key.code {
+            if let KeyCode::Char(c) = key.code {
                 if !key.ctrl && !key.alt && self.note_key(c) {
                     return;
                 }
@@ -3432,7 +3422,8 @@ impl App {
         }
         // Backspace edits nibbles left of the cursor before falling back to
         // the structural block deletion.
-        if self.mode.is_editing() && key == Key::new(Code::Backspace) && self.backspace_nibble() {
+        if self.mode.is_editing() && key == Key::new(KeyCode::Backspace) && self.backspace_nibble()
+        {
             return;
         }
         if let Some(action) = key::lookup(key) {
@@ -3440,7 +3431,7 @@ impl App {
             return;
         }
         if self.mode.is_editing() {
-            if let Code::Char(c) = key.code {
+            if let KeyCode::Char(c) = key.code {
                 if !key.ctrl && !key.alt {
                     if let Some(value) = c.to_digit(16) {
                         self.type_nibble(value as u8);
@@ -3452,22 +3443,22 @@ impl App {
 
     fn handle_code_key(&mut self, key: Key) {
         match key.code {
-            Code::Char('z') if key.ctrl => self.undo_module(),
-            Code::Char('y') if key.ctrl => self.redo_module(),
-            Code::Char('s') if key.ctrl => self.apply(Action::Save),
-            Code::Enter if key.alt => self.open_chooser(),
-            Code::Function(5) => self.reload_macros(),
-            Code::Left => self.code.move_left(),
-            Code::Right => self.code.move_right(),
-            Code::Up => self.code.move_up(),
-            Code::Down => self.code.move_down(),
-            Code::Home => self.code.move_home(),
-            Code::End => self.code.move_end(),
-            Code::Enter => self.code_mutate(|code| code.newline()),
-            Code::Backspace => self.code_mutate(|code| code.backspace()),
-            Code::Delete => self.code_mutate(|code| code.delete()),
-            Code::Tab => self.code_mutate(|code| code.tab()),
-            Code::Char(c) if !key.ctrl && !key.alt => {
+            KeyCode::Char('z') if key.ctrl => self.undo_module(),
+            KeyCode::Char('y') if key.ctrl => self.redo_module(),
+            KeyCode::Char('s') if key.ctrl => self.apply(Action::Save),
+            KeyCode::Enter if key.alt => self.open_chooser(),
+            KeyCode::Function(5) => self.reload_macros(),
+            KeyCode::Left => self.code.move_left(),
+            KeyCode::Right => self.code.move_right(),
+            KeyCode::Up => self.code.move_up(),
+            KeyCode::Down => self.code.move_down(),
+            KeyCode::Home => self.code.move_home(),
+            KeyCode::End => self.code.move_end(),
+            KeyCode::Enter => self.code_mutate(|code| code.newline()),
+            KeyCode::Backspace => self.code_mutate(|code| code.backspace()),
+            KeyCode::Delete => self.code_mutate(|code| code.delete()),
+            KeyCode::Tab => self.code_mutate(|code| code.tab()),
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
                 self.code_mutate(|code| code.insert(c));
             }
             _ => {}
@@ -3478,33 +3469,33 @@ impl App {
         if self.path_completion.is_some() && self.handle_completion_key(key) {
             return;
         }
-        let completes = key.code == Code::Tab && !key.shift && !key.ctrl && !key.alt;
+        let completes = key.code == KeyCode::Tab && !key.shift && !key.ctrl && !key.alt;
         if !completes {
             // Any other key closes the completion menu.
             self.path_completion = None;
         }
         match key.code {
-            Code::Esc => self.cancel_command(),
-            Code::Enter => self.execute_command_line(),
-            Code::Tab if completes => self.complete_input(),
+            KeyCode::Esc => self.cancel_command(),
+            KeyCode::Enter => self.execute_command_line(),
+            KeyCode::Tab if completes => self.complete_input(),
             // Alt-Backspace (and Alt-Ctrl-H, which some terminals send for it)
             // deletes the word before the cursor.
-            Code::Backspace if key.alt => self.input.kill_word_backward(),
-            Code::Char('h') if key.ctrl && key.alt => self.input.kill_word_backward(),
-            Code::Backspace => self.input.backspace(),
-            Code::Delete => self.input.delete(),
-            Code::Left if key.alt => self.input.move_word_left(),
-            Code::Left => self.input.move_left(),
-            Code::Right if key.alt => self.input.move_word_right(),
-            Code::Right => self.input.move_right(),
-            Code::Home => self.input.move_home(),
-            Code::End => self.input.move_end(),
+            KeyCode::Backspace if key.alt => self.input.kill_word_backward(),
+            KeyCode::Char('h') if key.ctrl && key.alt => self.input.kill_word_backward(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if key.alt => self.input.move_word_left(),
+            KeyCode::Left => self.input.move_left(),
+            KeyCode::Right if key.alt => self.input.move_word_right(),
+            KeyCode::Right => self.input.move_right(),
+            KeyCode::Home => self.input.move_home(),
+            KeyCode::End => self.input.move_end(),
             // Emacs/readline bindings.
-            Code::Char('a') if key.ctrl => self.input.move_home(),
-            Code::Char('e') if key.ctrl => self.input.move_end(),
-            Code::Char('b') if key.ctrl => self.input.move_left(),
-            Code::Char('f') if key.ctrl => self.input.move_right(),
-            Code::Char('d') if key.ctrl => {
+            KeyCode::Char('a') if key.ctrl => self.input.move_home(),
+            KeyCode::Char('e') if key.ctrl => self.input.move_end(),
+            KeyCode::Char('b') if key.ctrl => self.input.move_left(),
+            KeyCode::Char('f') if key.ctrl => self.input.move_right(),
+            KeyCode::Char('d') if key.ctrl => {
                 if self.input.is_empty() {
                     // End of input, like readline's EOF.
                     self.cancel_command();
@@ -3512,18 +3503,18 @@ impl App {
                     self.input.delete();
                 }
             }
-            Code::Char('h') if key.ctrl => self.input.backspace(),
-            Code::Char('k') if key.ctrl => self.input.kill_to_end(),
-            Code::Char('u') if key.ctrl => self.input.kill_to_start(),
-            Code::Char('w') if key.ctrl => self.input.kill_whitespace_word_backward(),
-            Code::Char('y') if key.ctrl => self.input.yank(),
-            Code::Char('t') if key.ctrl => self.input.transpose(),
-            Code::Char('g') if key.ctrl => self.cancel_command(),
-            Code::Char('c') if key.ctrl => self.cancel_command(),
-            Code::Char('b') if key.alt => self.input.move_word_left(),
-            Code::Char('f') if key.alt => self.input.move_word_right(),
-            Code::Char('d') if key.alt => self.input.kill_word_forward(),
-            Code::Char(c) if !key.ctrl && !key.alt => self.input.insert(c),
+            KeyCode::Char('h') if key.ctrl => self.input.backspace(),
+            KeyCode::Char('k') if key.ctrl => self.input.kill_to_end(),
+            KeyCode::Char('u') if key.ctrl => self.input.kill_to_start(),
+            KeyCode::Char('w') if key.ctrl => self.input.kill_whitespace_word_backward(),
+            KeyCode::Char('y') if key.ctrl => self.input.yank(),
+            KeyCode::Char('t') if key.ctrl => self.input.transpose(),
+            KeyCode::Char('g') if key.ctrl => self.cancel_command(),
+            KeyCode::Char('c') if key.ctrl => self.cancel_command(),
+            KeyCode::Char('b') if key.alt => self.input.move_word_left(),
+            KeyCode::Char('f') if key.alt => self.input.move_word_right(),
+            KeyCode::Char('d') if key.alt => self.input.kill_word_forward(),
+            KeyCode::Char(c) if !key.ctrl && !key.alt => self.input.insert(c),
             _ => {}
         }
     }
@@ -3533,23 +3524,23 @@ impl App {
     fn handle_completion_key(&mut self, key: Key) -> bool {
         let plain = !key.ctrl && !key.alt && !key.shift;
         match key.code {
-            Code::Up => self.move_completion(-1),
-            Code::Down => self.move_completion(1),
-            Code::PageUp => self.move_completion(-COMPLETION_PAGE),
-            Code::PageDown => self.move_completion(COMPLETION_PAGE),
-            Code::Home => self.select_completion(0),
-            Code::End => self.select_completion(usize::MAX),
+            KeyCode::Up => self.move_completion(-1),
+            KeyCode::Down => self.move_completion(1),
+            KeyCode::PageUp => self.move_completion(-COMPLETION_PAGE),
+            KeyCode::PageDown => self.move_completion(COMPLETION_PAGE),
+            KeyCode::Home => self.select_completion(0),
+            KeyCode::End => self.select_completion(usize::MAX),
             // Emacs-style movement inside the menu.
-            Code::Char('p') if key.ctrl => self.move_completion(-1),
-            Code::Char('n') if key.ctrl => self.move_completion(1),
-            Code::Tab | Code::Enter if plain => self.accept_completion(),
-            Code::Esc => self.path_completion = None,
+            KeyCode::Char('p') if key.ctrl => self.move_completion(-1),
+            KeyCode::Char('n') if key.ctrl => self.move_completion(1),
+            KeyCode::Tab | KeyCode::Enter if plain => self.accept_completion(),
+            KeyCode::Esc => self.path_completion = None,
             // Typing narrows the list instead of closing it.
-            Code::Char(c) if !key.ctrl && !key.alt => {
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
                 self.input.insert(c);
                 self.refilter_completions();
             }
-            Code::Backspace if key.alt => {
+            KeyCode::Backspace if key.alt => {
                 let floor = self.completion_floor();
                 if self.input.cursor() <= floor {
                     return false;
@@ -3557,7 +3548,7 @@ impl App {
                 self.input.kill_word_backward_from(floor);
                 self.refilter_completions();
             }
-            Code::Backspace if !key.ctrl && !key.shift => {
+            KeyCode::Backspace if !key.ctrl && !key.shift => {
                 let floor = self.completion_floor();
                 if self.input.cursor() <= floor {
                     return false;
@@ -3657,25 +3648,25 @@ impl App {
     fn handle_chooser_key(&mut self, key: Key) {
         if key.ctrl {
             match key.code {
-                Code::Char('c') => return self.chooser_copy(),
-                Code::Char('x') => return self.chooser_cut(),
-                Code::Char('v') => return self.chooser_paste(),
-                Code::Char('z') => return self.chooser_undo(),
-                Code::Char('y') => return self.chooser_redo(),
+                KeyCode::Char('c') => return self.chooser_copy(),
+                KeyCode::Char('x') => return self.chooser_cut(),
+                KeyCode::Char('v') => return self.chooser_paste(),
+                KeyCode::Char('z') => return self.chooser_undo(),
+                KeyCode::Char('y') => return self.chooser_redo(),
                 _ => {}
             }
         }
         match key.code {
-            Code::Esc => {
+            KeyCode::Esc => {
                 self.chooser = None;
                 self.set_mode(self.previous_mode);
             }
-            Code::Enter => self.accept_chooser(),
-            Code::Left => self.move_chooser(-1, 0),
-            Code::Right => self.move_chooser(1, 0),
-            Code::Up => self.move_chooser(0, -1),
-            Code::Down => self.move_chooser(0, 1),
-            Code::Char(c) => {
+            KeyCode::Enter => self.accept_chooser(),
+            KeyCode::Left => self.move_chooser(-1, 0),
+            KeyCode::Right => self.move_chooser(1, 0),
+            KeyCode::Up => self.move_chooser(0, -1),
+            KeyCode::Down => self.move_chooser(0, 1),
+            KeyCode::Char(c) => {
                 if let Some(chooser) = self.chooser.as_mut() {
                     chooser.type_hex(c);
                 }
@@ -3798,8 +3789,8 @@ fn shrink_vertical(selection: &mut Selection) -> bool {
     }
 }
 
-fn module_source(project: &mtrak_midi_io::TrackerProject, id: u8) -> Option<String> {
-    if let Some(source) = builtin_module(id) {
+fn module_source(project: &mtrak_midi_io::Project, id: u8) -> Option<String> {
+    if let Some(source) = builtin_source(id) {
         return Some(source.to_string());
     }
     project.modules.get(&id).cloned()
@@ -3905,7 +3896,7 @@ mod tests {
     }
 
     fn write_project_file(dir: &std::path::Path, name: &str) -> PathBuf {
-        let project = mtrak_midi_io::TrackerProject::new(Composition::new());
+        let project = mtrak_midi_io::Project::new(Composition::new());
         let bytes = mtrak_midi_io::smf::save_project(&project, None).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -3913,7 +3904,7 @@ mod tests {
     }
 
     fn app_with(rows: usize, tracks: usize) -> App {
-        let mut project = mtrak_midi_io::TrackerProject::new(Composition::new());
+        let mut project = mtrak_midi_io::Project::new(Composition::new());
         {
             let pattern = project.composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(rows).unwrap();
@@ -3930,8 +3921,8 @@ mod tests {
         Some(MacroCall::new(0x00, 0x90, key, velocity))
     }
 
-    fn slot_event(app: &App, row: usize, track: usize) -> Option<MacroCall> {
-        app.pattern().slot(row, track).unwrap().event
+    fn slot_value(app: &App, row: usize, track: usize) -> Option<MacroCall> {
+        app.pattern().slot(row, track).unwrap().value
     }
 
     fn type_hex(app: &mut App, hex: &str) {
@@ -3967,7 +3958,7 @@ mod tests {
         assert_eq!(app.cursor(), (0, 0, 7));
         app.apply(Action::MoveRight);
         assert_eq!(app.cursor(), (0, 0, 8), "first offset nibble");
-        let display = app.cell_display(0, 0);
+        let display = app.cell_text(0, 0);
         assert_eq!(display.chars().nth(8), Some('+'));
         // Four more moves reach the next track's first event nibble.
         for _ in 0..4 {
@@ -3980,11 +3971,11 @@ mod tests {
     fn typing_commits_immediately_and_undoes_per_cell_session() {
         let mut app = app_with(4, 2);
         type_hex(&mut app, "00903C64");
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
         app.apply(Action::Undo);
-        assert_eq!(slot_event(&app, 0, 0), None);
+        assert_eq!(slot_value(&app, 0, 0), None);
         app.apply(Action::Redo);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
     }
 
     #[test]
@@ -3993,14 +3984,14 @@ mod tests {
         // Only the first six nibbles of a note-on are entered.
         type_hex(&mut app, "00903C");
         app.apply(Action::MoveDown);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 0));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 0));
         // A fully typed call, even one whose ID is zero, is a valid slot.
         app.apply(Action::TopLeft);
         app.apply(Action::MoveDown);
         app.apply(Action::MoveUp);
         type_hex(&mut app, "00000000");
         app.apply(Action::MoveDown);
-        assert_eq!(slot_event(&app, 0, 0), Some(MacroCall::new(0, 0, 0, 0)));
+        assert_eq!(slot_value(&app, 0, 0), Some(MacroCall::new(0, 0, 0, 0)));
     }
 
     #[test]
@@ -4032,7 +4023,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
@@ -4041,9 +4032,9 @@ mod tests {
             .unwrap()
             .offset = 5;
         app.apply(Action::ToggleOffsets);
-        assert!(app.cell_display(0, 0).ends_with("+0005"));
+        assert!(app.cell_text(0, 0).ends_with("+0005"));
         // A cell with no event still shows a zero offset column.
-        assert!(app.cell_display(1, 0).ends_with("+0000"));
+        assert!(app.cell_text(1, 0).ends_with("+0000"));
     }
 
     #[test]
@@ -4065,22 +4056,22 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 1, note(62, 100));
+            .set_value(0, 1, note(62, 100));
         // Full-width brush covers both tracks.
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), None);
-        assert_eq!(slot_event(&app, 0, 1), None);
+        assert_eq!(slot_value(&app, 0, 0), None);
+        assert_eq!(slot_value(&app, 0, 1), None);
         app.apply(Action::Undo);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-        assert_eq!(slot_event(&app, 0, 1), note(62, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 1), note(62, 100));
     }
 
     #[test]
@@ -4091,26 +4082,26 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(0, 0, note(60, 100));
+                .set_value(0, 0, note(60, 100));
             app.project
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(0, 1, note(62, 100));
+                .set_value(0, 1, note(62, 100));
             // A non-zero nibble must not turn `.` into a partial byte clear.
             app.apply(Action::MoveRight);
             app.apply(Action::MoveRight);
             app.set_mode(mode);
             app.apply(Action::ClearBlock);
-            assert_eq!(slot_event(&app, 0, 0), None, "{mode:?}");
+            assert_eq!(slot_value(&app, 0, 0), None, "{mode:?}");
             assert_eq!(
-                slot_event(&app, 0, 1),
+                slot_value(&app, 0, 1),
                 note(62, 100),
                 "only the cursor cell is cleared in {mode:?}"
             );
             assert_eq!(app.cursor(), (0, 0, 2), "the cursor is unchanged");
             app.apply(Action::Undo);
-            assert_eq!(slot_event(&app, 0, 0), note(60, 100), "{mode:?}");
+            assert_eq!(slot_value(&app, 0, 0), note(60, 100), "{mode:?}");
         }
     }
 
@@ -4125,14 +4116,14 @@ mod tests {
                 .unwrap()
                 .slot_mut(0, 0)
                 .unwrap();
-            slot.event = note(67, 100);
+            slot.value = note(67, 100);
             slot.offset = 3;
         }
         app.start_playback();
         app.tick_playback(25_000);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.apply(Action::ClearBlock);
-        assert_eq!(slot_event(&app, 0, 0), None);
+        assert_eq!(slot_value(&app, 0, 0), None);
         assert!(
             !app.play_events.iter().any(|timed| {
                 matches!(
@@ -4166,7 +4157,7 @@ mod tests {
         app.track = 0;
         app.nibble = 0;
         app.apply(Action::Paste);
-        assert_eq!(slot_event(&app, 2, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(60, 100));
         // The destination offset is untouched when offsets are hidden.
         assert_eq!(app.pattern().slot(2, 0).unwrap().offset, 0);
     }
@@ -4179,7 +4170,7 @@ mod tests {
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Cut);
-        assert_eq!(slot_event(&app, 0, 0), None);
+        assert_eq!(slot_value(&app, 0, 0), None);
         assert!(!app.clipboard.is_empty());
     }
 
@@ -4190,28 +4181,28 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 1, note(62, 100));
+            .set_value(0, 1, note(62, 100));
         // A two-nibble brush only touches track 0.
         app.apply(Action::BrushWider);
         app.apply(Action::InsertBlock);
-        assert_eq!(slot_event(&app, 1, 0), note(60, 100));
-        assert_eq!(slot_event(&app, 0, 1), note(62, 100), "track 1 unmoved");
+        assert_eq!(slot_value(&app, 1, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 1), note(62, 100), "track 1 unmoved");
     }
 
     #[test]
     fn screens_switch_with_function_keys() {
         let mut app = app_with(4, 2);
         assert_eq!(app.screen(), Screen::Pattern);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         assert_eq!(app.screen(), Screen::Code);
-        app.handle_key(Key::new(Code::Function(1)));
+        app.handle_key(Key::new(KeyCode::Function(1)));
         assert_eq!(app.screen(), Screen::Help);
-        app.handle_key(Key::new(Code::Function(3)));
+        app.handle_key(Key::new(KeyCode::Function(3)));
         assert_eq!(app.screen(), Screen::Pattern);
     }
 
@@ -4224,7 +4215,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.start_playback();
         assert!(app.is_playing());
         // 24 TPB / 4 LPB = 6 ticks per row, 8 rows = 48 ticks at 120 BPM.
@@ -4252,23 +4243,23 @@ mod tests {
         let mut app = app_with(4, 1);
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, &format!("r {dir}/uni"));
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.input_text(), format!("r {dir}/unique.mid"));
         assert_eq!(app.input_cursor(), app.input_text().chars().count());
         assert_eq!(app.mode(), Mode::Command, "Tab keeps command mode open");
 
         // File names with spaces are completed as one argument.
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, &format!("w {dir}/with"));
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.input_text(), format!("w {dir}/with space.mid"));
 
         // Other commands and a Tab on the command name do nothing.
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "bpm 12");
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.input_text(), "bpm 12");
     }
 
@@ -4279,29 +4270,29 @@ mod tests {
         type_hex(&mut app, "r /tmp/song.mid");
 
         // Alt-Backspace deletes the word before the cursor...
-        app.handle_key(Key::alt(Code::Backspace));
+        app.handle_key(Key::alt(KeyCode::Backspace));
         assert_eq!(app.input_text(), "r /tmp/song.");
         // ...and Ctrl-Y puts it back.
-        app.handle_key(Key::ctrl(Code::Char('y')));
+        app.handle_key(Key::ctrl(KeyCode::Char('y')));
         assert_eq!(app.input_text(), "r /tmp/song.mid");
 
         // Ctrl-A/Ctrl-K/Ctrl-Y: home, kill the line, yank it back.
-        app.handle_key(Key::ctrl(Code::Char('a')));
+        app.handle_key(Key::ctrl(KeyCode::Char('a')));
         assert_eq!(app.input_cursor(), 0);
-        app.handle_key(Key::ctrl(Code::Char('k')));
+        app.handle_key(Key::ctrl(KeyCode::Char('k')));
         assert_eq!(app.input_text(), "");
-        app.handle_key(Key::ctrl(Code::Char('y')));
+        app.handle_key(Key::ctrl(KeyCode::Char('y')));
         assert_eq!(app.input_text(), "r /tmp/song.mid");
 
         // Ctrl-E goes to the end, Ctrl-W kills the whole argument.
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         assert_eq!(app.input_cursor(), app.input_text().chars().count());
-        app.handle_key(Key::ctrl(Code::Char('w')));
+        app.handle_key(Key::ctrl(KeyCode::Char('w')));
         assert_eq!(app.input_text(), "r ");
         assert_eq!(app.input_cursor(), 2);
 
         // Ctrl-C abandons the command.
-        app.handle_key(Key::ctrl(Code::Char('c')));
+        app.handle_key(Key::ctrl(KeyCode::Char('c')));
         assert_eq!(app.mode(), Mode::Edit);
         assert!(app.input_text().is_empty());
     }
@@ -4311,14 +4302,14 @@ mod tests {
         let mut app = app_with(4, 1);
         app.handle_key(Key::ch(':'));
         assert_eq!(app.mode(), Mode::Command);
-        app.handle_key(Key::ctrl(Code::Char('d')));
+        app.handle_key(Key::ctrl(KeyCode::Char('d')));
         assert_eq!(app.mode(), Mode::Edit);
 
         // With text, Ctrl-D deletes the character at the cursor instead.
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "abc");
-        app.handle_key(Key::ctrl(Code::Char('a')));
-        app.handle_key(Key::ctrl(Code::Char('d')));
+        app.handle_key(Key::ctrl(KeyCode::Char('a')));
+        app.handle_key(Key::ctrl(KeyCode::Char('d')));
         assert_eq!(app.input_text(), "bc");
         assert_eq!(app.mode(), Mode::Command);
     }
@@ -4342,10 +4333,10 @@ mod tests {
 
         let mut app = app_with(4, 1);
         let open_menu = |app: &mut App| {
-            app.handle_key(Key::new(Code::Esc));
+            app.handle_key(Key::new(KeyCode::Esc));
             app.handle_key(Key::ch(':'));
             type_hex(app, &format!("r {dir}/"));
-            app.handle_key(Key::new(Code::Tab));
+            app.handle_key(Key::new(KeyCode::Tab));
             assert_eq!(app.input_text(), format!("r {dir}/"));
             let (values, matches, selected) = app.path_completions().unwrap();
             assert_eq!(values.to_vec(), expected);
@@ -4360,44 +4351,44 @@ mod tests {
         assert_eq!(selected(&app), 0);
 
         // Arrows, Home/End, and PgUp/PgDn move the highlight (clamped).
-        app.handle_key(Key::new(Code::Down));
+        app.handle_key(Key::new(KeyCode::Down));
         assert_eq!(selected(&app), 1);
-        app.handle_key(Key::new(Code::Down));
+        app.handle_key(Key::new(KeyCode::Down));
         assert_eq!(selected(&app), 2);
-        app.handle_key(Key::new(Code::End));
+        app.handle_key(Key::new(KeyCode::End));
         assert_eq!(selected(&app), 3);
-        app.handle_key(Key::new(Code::Down));
+        app.handle_key(Key::new(KeyCode::Down));
         assert_eq!(selected(&app), 3, "clamped at the end");
-        app.handle_key(Key::new(Code::PageDown));
+        app.handle_key(Key::new(KeyCode::PageDown));
         assert_eq!(selected(&app), 3);
-        app.handle_key(Key::new(Code::Home));
+        app.handle_key(Key::new(KeyCode::Home));
         assert_eq!(selected(&app), 0);
-        app.handle_key(Key::new(Code::PageUp));
+        app.handle_key(Key::new(KeyCode::PageUp));
         assert_eq!(selected(&app), 0, "clamped at the start");
-        app.handle_key(Key::ctrl(Code::Char('n')));
+        app.handle_key(Key::ctrl(KeyCode::Char('n')));
         assert_eq!(selected(&app), 1);
-        app.handle_key(Key::ctrl(Code::Char('p')));
+        app.handle_key(Key::ctrl(KeyCode::Char('p')));
         assert_eq!(selected(&app), 0);
 
         // Tab accepts the highlighted candidate without running the command.
-        app.handle_key(Key::new(Code::Down));
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Down));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.input_text(), format!("r {dir}/bb.mid"));
         assert!(app.path_completions().is_none());
         assert_eq!(app.mode(), Mode::Command);
 
         // Enter does the same.
         open_menu(&mut app);
-        app.handle_key(Key::new(Code::Down));
-        app.handle_key(Key::new(Code::Down));
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Down));
+        app.handle_key(Key::new(KeyCode::Down));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.input_text(), format!("r {dir}/cc.mid"));
         assert!(app.path_completions().is_none());
         assert_eq!(app.mode(), Mode::Command);
 
         // Esc only closes the menu; it does not abandon the command line.
         open_menu(&mut app);
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.path_completions().is_none());
         assert_eq!(app.mode(), Mode::Command);
         assert_eq!(app.input_text(), format!("r {dir}/"));
@@ -4417,7 +4408,7 @@ mod tests {
         let mut app = app_with(4, 1);
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, &format!("r {dir}/"));
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.path_completions().unwrap().1.len(), 4);
 
         // Typing narrows the match list and keeps the menu open...
@@ -4427,18 +4418,18 @@ mod tests {
         assert_eq!(values[matches[selected]], format!("{dir}/cc.mid"));
         assert_eq!(matches.len(), 1);
         // ...and Tab accepts the only match.
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.input_text(), format!("r {dir}/cc.mid"));
         assert!(app.path_completions().is_none());
 
         // Backspace widens the list again.
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, &format!("r {dir}/"));
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         app.handle_key(Key::ch('c'));
         assert_eq!(app.path_completions().unwrap().1.len(), 1);
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.input_text(), format!("r {dir}/"));
         assert_eq!(app.path_completions().unwrap().1.len(), 4);
 
@@ -4446,7 +4437,7 @@ mod tests {
         app.handle_key(Key::ch('c'));
         app.handle_key(Key::ch('c'));
         assert_eq!(app.path_completions().unwrap().1.len(), 1);
-        app.handle_key(Key::alt(Code::Backspace));
+        app.handle_key(Key::alt(KeyCode::Backspace));
         assert_eq!(app.input_text(), format!("r {dir}/"));
         assert_eq!(app.path_completions().unwrap().1.len(), 4);
 
@@ -4462,11 +4453,11 @@ mod tests {
     fn record_step_is_session_local_and_set_by_alt_digits_and_the_command() {
         let mut app = app_with(8, 2);
         assert_eq!(app.recording_step(), 1);
-        app.handle_key(Key::alt(Code::Char('3')));
+        app.handle_key(Key::alt(KeyCode::Char('3')));
         assert_eq!(app.recording_step(), 3);
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "step 17");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.recording_step(), 17);
         assert_eq!(app.mode(), Mode::Edit);
     }
@@ -4477,20 +4468,20 @@ mod tests {
         assert_eq!(app.transpose(), 0);
         assert!(!app.is_dirty());
 
-        app.handle_key(Key::new(Code::Function(8)));
+        app.handle_key(Key::new(KeyCode::Function(8)));
         assert_eq!(app.transpose(), 12);
         assert!(!app.is_dirty(), "transpose is a session setting");
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
-        assert_eq!(slot_event(&app, 0, 0), note(72, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(72, 100));
 
         let mut app = app_with(4, 1);
-        app.handle_key(Key::new(Code::Function(7)));
-        app.handle_key(Key::new(Code::Function(7)));
+        app.handle_key(Key::new(KeyCode::Function(7)));
+        app.handle_key(Key::new(KeyCode::Function(7)));
         assert_eq!(app.transpose(), -24);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
-        assert_eq!(slot_event(&app, 0, 0), note(36, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(36, 100));
     }
 
     #[test]
@@ -4498,49 +4489,49 @@ mod tests {
         let mut app = app_with(4, 1);
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "transpose -12");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.transpose(), -12);
         assert!(!app.is_dirty());
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
-        assert_eq!(slot_event(&app, 0, 0), note(48, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(48, 100));
 
         // No argument reports the current value.
         let mut app = app_with(4, 1);
         app.set_transpose(5);
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "transpose");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.message().map(|m| m.text.as_str()), Some("transpose +5"));
 
         // Out-of-range values are rejected and leave the setting unchanged.
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "transpose 999");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert!(app.command_failed());
         assert_eq!(app.transpose(), 5);
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
 
         // F7/F8 saturate instead of overflowing.
         app.set_transpose(MAX_TRANSPOSE);
-        app.handle_key(Key::new(Code::Function(8)));
+        app.handle_key(Key::new(KeyCode::Function(8)));
         assert_eq!(app.transpose(), MAX_TRANSPOSE);
         app.set_transpose(MIN_TRANSPOSE);
-        app.handle_key(Key::new(Code::Function(7)));
+        app.handle_key(Key::new(KeyCode::Function(7)));
         assert_eq!(app.transpose(), MIN_TRANSPOSE);
 
         // Notes clamp to the MIDI range.
         let mut app = app_with(4, 1);
         app.set_transpose(MAX_TRANSPOSE);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
-        assert_eq!(slot_event(&app, 0, 0), note(127, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(127, 100));
 
         let mut app = app_with(4, 1);
         app.set_transpose(MIN_TRANSPOSE);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
-        assert_eq!(slot_event(&app, 0, 0), note(0, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(0, 100));
     }
 
     #[test]
@@ -4569,8 +4560,8 @@ mod tests {
     fn ctrl_q_quits_from_every_screen() {
         for function in [1u8, 2, 3, 4] {
             let mut app = app_with(4, 2);
-            app.handle_key(Key::new(Code::Function(function)));
-            app.handle_key(Key::ctrl(Code::Char('q')));
+            app.handle_key(Key::new(KeyCode::Function(function)));
+            app.handle_key(Key::ctrl(KeyCode::Char('q')));
             assert!(app.should_quit(), "ctrl-q on screen {function}");
         }
     }
@@ -4585,7 +4576,7 @@ mod tests {
         app.set_midi(manager);
 
         app.start_playback();
-        app.handle_key(Key::ctrl(Code::Char('q')));
+        app.handle_key(Key::ctrl(KeyCode::Char('q')));
         assert!(app.should_quit());
         assert!(!app.is_playing());
 
@@ -4599,9 +4590,9 @@ mod tests {
     #[test]
     fn ctrl_s_saves_without_typing_on_the_code_screen() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         let line = app.code_editor().line(0).to_vec();
-        app.handle_key(Key::ctrl(Code::Char('s')));
+        app.handle_key(Key::ctrl(KeyCode::Char('s')));
         assert_eq!(app.code_editor().line(0), &line[..], "no 's' is typed");
         assert!(!app.should_quit());
     }
@@ -4609,14 +4600,14 @@ mod tests {
     #[test]
     fn alt_enter_opens_the_chooser() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::alt(Code::Enter));
+        app.handle_key(Key::alt(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Chooser);
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
 
         // On the Code screen Alt-Enter must not fall through to a newline.
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         let lines = app.code_editor().line_count();
-        app.handle_key(Key::alt(Code::Enter));
+        app.handle_key(Key::alt(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Chooser);
         assert_eq!(app.code_editor().line_count(), lines);
     }
@@ -4629,7 +4620,7 @@ mod tests {
         for c in "4f".chars() {
             app.handle_key(Key::ch(c));
         }
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Edit);
         assert_eq!(app.current_pattern(), PatternId(0x4F));
         assert!(app.pattern_exists(0x4F));
@@ -4642,7 +4633,7 @@ mod tests {
         for c in "10".chars() {
             app.handle_key(Key::ch(c));
         }
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert_eq!(app.mode(), Mode::Edit);
         assert_eq!(app.current_pattern(), PatternId(0));
         assert!(!app.pattern_exists(0x10));
@@ -4652,7 +4643,7 @@ mod tests {
     fn chooser_protects_the_main_pattern() {
         let mut app = app_with(4, 2);
         app.apply(Action::OpenChooser);
-        app.handle_key(Key::ctrl(Code::Char('x')));
+        app.handle_key(Key::ctrl(KeyCode::Char('x')));
         assert!(app.pattern_exists(0), "main pattern cannot be cut");
     }
 
@@ -4663,14 +4654,14 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.execute(Command::PatternNew(Some(4))).unwrap();
         app.apply(Action::OpenChooser);
         app.chooser.as_mut().unwrap().cursor = 0;
-        app.handle_key(Key::ctrl(Code::Char('c')));
+        app.handle_key(Key::ctrl(KeyCode::Char('c')));
         app.chooser.as_mut().unwrap().cursor = 0x20;
-        app.handle_key(Key::ctrl(Code::Char('v')));
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::ctrl(KeyCode::Char('v')));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.pattern_exists(0x20));
         assert_eq!(
             app.project()
@@ -4679,7 +4670,7 @@ mod tests {
                 .unwrap()
                 .slot(0, 0)
                 .unwrap()
-                .event,
+                .value,
             note(60, 100)
         );
     }
@@ -4687,24 +4678,24 @@ mod tests {
     #[test]
     fn code_screen_creates_lazy_user_modules_and_edits_them() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         app.apply(Action::OpenChooser);
         for c in "40".chars() {
             app.handle_key(Key::ch(c));
         }
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.module_id(), 0x40);
         assert!(app.module_source(0x40).unwrap().contains("(fn M.run"));
         app.handle_key(Key::ch('X'));
         assert!(app.project().modules.get(&0x40).unwrap().contains('X'));
-        app.handle_key(Key::ctrl(Code::Char('z')));
+        app.handle_key(Key::ctrl(KeyCode::Char('z')));
         assert!(!app.project().modules.get(&0x40).unwrap().contains('X'));
     }
 
     #[test]
     fn builtin_modules_are_read_only() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         app.select_module(1);
         assert!(app.module_readonly(1));
         let before = app.project().modules.get(&1).cloned();
@@ -4722,7 +4713,7 @@ mod tests {
         type_hex(&mut app, "00904064"); // pattern 1
         app.execute(Command::PatternSelect(PatternId(0))).unwrap();
         app.apply(Action::Undo);
-        assert_eq!(slot_event(&app, 0, 0), None);
+        assert_eq!(slot_value(&app, 0, 0), None);
         assert_eq!(
             app.project()
                 .composition
@@ -4730,7 +4721,7 @@ mod tests {
                 .unwrap()
                 .slot(0, 0)
                 .unwrap()
-                .event,
+                .value,
             note(64, 100),
             "the other pattern's history is untouched"
         );
@@ -4741,15 +4732,15 @@ mod tests {
         let mut app = app_with(4, 1);
         app.handle_key(Key::ch('9'));
         assert_eq!(app.cursor(), (0, 0, 1));
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.cursor(), (0, 0, 0), "the cursor steps back");
-        assert_eq!(app.cell_display(0, 0), "········", "the digit is gone");
-        assert_eq!(slot_event(&app, 0, 0), None);
+        assert_eq!(app.cell_text(0, 0), "········", "the digit is gone");
+        assert_eq!(slot_value(&app, 0, 0), None);
 
         // The erased nibble can be retyped immediately.
         app.handle_key(Key::ch('9'));
         assert_eq!(app.cursor(), (0, 0, 1));
-        assert_eq!(app.cell_display(0, 0), "9·······");
+        assert_eq!(app.cell_text(0, 0), "9·······");
     }
 
     #[test]
@@ -4759,38 +4750,38 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         for _ in 0..3 {
-            app.handle_key(Key::new(Code::Right));
+            app.handle_key(Key::new(KeyCode::Right));
         }
         assert_eq!(app.cursor(), (0, 0, 3));
-        assert_eq!(app.cell_display(0, 0), "00903C64");
+        assert_eq!(app.cell_text(0, 0), "00903C64");
 
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.cursor(), (0, 0, 2));
-        assert_eq!(app.cell_display(0, 0), "00·03C64");
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100), "slot untouched");
+        assert_eq!(app.cell_text(0, 0), "00·03C64");
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100), "slot untouched");
 
         // Retyping restores the complete event.
         app.handle_key(Key::ch('9'));
         assert_eq!(app.cursor(), (0, 0, 3));
-        assert_eq!(app.cell_display(0, 0), "00903C64");
+        assert_eq!(app.cell_text(0, 0), "00903C64");
     }
 
     #[test]
     fn backspace_clears_offset_nibbles_too() {
         let mut app = app_with(4, 1);
         app.apply(Action::ToggleOffsets);
-        assert_eq!(app.cell_display(0, 0), "········+0000");
+        assert_eq!(app.cell_text(0, 0), "········+0000");
         for _ in 0..8 {
             app.apply(Action::MoveRight);
         }
         app.handle_key(Key::ch('8'));
         assert_eq!(app.cursor(), (0, 0, 9));
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.cursor(), (0, 0, 8));
         assert_eq!(
-            app.cell_display(0, 0),
+            app.cell_text(0, 0),
             "········+·000",
             "the typed offset nibble is blanked again"
         );
@@ -4804,7 +4795,7 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(row, 0, note(60 + row as u8, 100));
+                .set_value(row, 0, note(60 + row as u8, 100));
         }
         for _ in 0..3 {
             app.apply(Action::MoveDown);
@@ -4813,8 +4804,8 @@ mod tests {
 
         app.apply(Action::BackspaceBlock);
         assert_eq!(app.cursor().0, 2, "the cursor rides the shifted cells");
-        assert_eq!(slot_event(&app, 2, 0), note(63, 100));
-        assert_eq!(slot_event(&app, 3, 0), note(64, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(63, 100));
+        assert_eq!(slot_value(&app, 3, 0), note(64, 100));
 
         // A taller brush shifts the same number of rows (LPB = 4 here).
         let mut app = app_with(8, 1);
@@ -4823,7 +4814,7 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(row, 0, note(60 + row as u8, 100));
+                .set_value(row, 0, note(60 + row as u8, 100));
         }
         for _ in 0..6 {
             app.apply(Action::MoveDown);
@@ -4831,8 +4822,8 @@ mod tests {
         app.apply(Action::BrushTaller);
         app.apply(Action::BackspaceBlock);
         assert_eq!(app.cursor().0, 2);
-        assert_eq!(slot_event(&app, 2, 0), note(66, 100));
-        assert_eq!(slot_event(&app, 3, 0), note(67, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(66, 100));
+        assert_eq!(slot_value(&app, 3, 0), note(67, 100));
     }
 
     #[test]
@@ -4843,9 +4834,9 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(1, 0, note(60, 100));
-        app.handle_key(Key::new(Code::Backspace));
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+            .set_value(1, 0, note(60, 100));
+        app.handle_key(Key::new(KeyCode::Backspace));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
 
         // ...but a cell edited in this session swallows it instead of
         // shifting rows under the user.
@@ -4854,62 +4845,62 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(1, 0, note(60, 100));
+            .set_value(1, 0, note(60, 100));
         app.handle_key(Key::ch('9'));
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.cursor(), (0, 0, 0));
-        app.handle_key(Key::new(Code::Backspace));
-        assert!(slot_event(&app, 0, 0).is_none(), "no row shift");
-        assert_eq!(slot_event(&app, 1, 0), note(60, 100));
+        app.handle_key(Key::new(KeyCode::Backspace));
+        assert!(slot_value(&app, 0, 0).is_none(), "no row shift");
+        assert_eq!(slot_value(&app, 1, 0), note(60, 100));
     }
 
     #[test]
     fn note_entry_uses_global_settings() {
         let mut app = app_with(8, 1);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         assert_eq!(app.mode(), Mode::Rec);
         app.handle_key(Key::ch('z'));
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
         assert_eq!(app.cursor().0, 1, "REC advances by the recording step");
     }
 
     #[test]
     fn rec_step_advances_by_the_configured_step_and_clamps() {
         let mut app = app_with(4, 1);
-        app.handle_key(Key::ctrl(Code::Char('r')));
-        app.handle_key(Key::alt(Code::Char('2')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
+        app.handle_key(Key::alt(KeyCode::Char('2')));
         app.handle_key(Key::ch('z'));
         assert_eq!(app.cursor().0, 2);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
         app.handle_key(Key::ch('x'));
         assert_eq!(app.cursor().0, 3, "clamped at the final row");
-        assert_eq!(slot_event(&app, 2, 0), note(62, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(62, 100));
 
         // Step 0 leaves the row unchanged and replaces the same cell.
-        app.handle_key(Key::alt(Code::Char('0')));
+        app.handle_key(Key::alt(KeyCode::Char('0')));
         app.handle_key(Key::ch('c'));
         assert_eq!(app.cursor().0, 3);
-        assert_eq!(slot_event(&app, 3, 0), note(64, 100));
+        assert_eq!(slot_value(&app, 3, 0), note(64, 100));
         app.handle_key(Key::ch('d'));
         assert_eq!(app.cursor().0, 3);
-        assert_eq!(slot_event(&app, 3, 0), note(63, 100));
+        assert_eq!(slot_value(&app, 3, 0), note(63, 100));
     }
 
     #[test]
     fn each_recorded_note_is_one_independent_undo_step() {
         let mut app = app_with(4, 1);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
         app.handle_key(Key::ch('x'));
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-        assert_eq!(slot_event(&app, 1, 0), note(62, 100));
-        app.handle_key(Key::ctrl(Code::Char('z')));
-        assert_eq!(slot_event(&app, 1, 0), None);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-        app.handle_key(Key::ctrl(Code::Char('z')));
-        assert_eq!(slot_event(&app, 0, 0), None);
-        app.handle_key(Key::ctrl(Code::Char('y')));
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 1, 0), note(62, 100));
+        app.handle_key(Key::ctrl(KeyCode::Char('z')));
+        assert_eq!(slot_value(&app, 1, 0), None);
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
+        app.handle_key(Key::ctrl(KeyCode::Char('z')));
+        assert_eq!(slot_value(&app, 0, 0), None);
+        app.handle_key(Key::ctrl(KeyCode::Char('y')));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
     }
 
     #[test]
@@ -4922,28 +4913,28 @@ mod tests {
         app.set_midi(manager);
 
         assert_eq!(app.mode(), Mode::Edit);
-        app.handle_key(Key::ctrl(Code::Char('p')));
+        app.handle_key(Key::ctrl(KeyCode::Char('p')));
         assert_eq!(app.mode(), Mode::Play);
         app.handle_key(Key::ch('z'));
         assert_eq!(sent.borrow().as_slice(), &[vec![0x90, 60, 100]]);
         assert_eq!(app.cursor(), (0, 0, 0));
-        assert!(slot_event(&app, 0, 0).is_none());
+        assert!(slot_value(&app, 0, 0).is_none());
         assert!(!app.is_dirty(), "PLAY never mutates pattern data");
     }
 
     #[test]
     fn play_and_rec_use_the_selected_scale() {
         let mut app = app_with(4, 1);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('s'));
-        assert_eq!(slot_event(&app, 0, 0), note(61, 100), "chromatic s = C#");
+        assert_eq!(slot_value(&app, 0, 0), note(61, 100), "chromatic s = C#");
 
         let mut app = app_with(4, 1);
         app.project.composition.global_settings_mut().scale =
             mtrak_core::settings::lookup_builtin("major").unwrap();
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('x'));
-        assert_eq!(slot_event(&app, 0, 0), note(62, 100), "major degree 1 = D");
+        assert_eq!(slot_value(&app, 0, 0), note(62, 100), "major degree 1 = D");
     }
 
     #[test]
@@ -4951,15 +4942,15 @@ mod tests {
         let mut app = app_with(8, 1);
         let pattern = app.project.composition.pattern_mut(PatternId(0)).unwrap();
         // A control change supplies only a channel.
-        pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0xB5, 7, 99)));
+        pattern.set_value(0, 0, Some(MacroCall::new(0x00, 0xB5, 7, 99)));
         // A non-MIDI macro call is ignored by the default scan.
-        pattern.set_call(1, 0, Some(MacroCall::new(0x41, 0, 0, 0)));
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        pattern.set_value(1, 0, Some(MacroCall::new(0x41, 0, 0, 0)));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.apply(Action::MoveDown);
         app.apply(Action::MoveDown);
         app.handle_key(Key::ch('z'));
         assert_eq!(
-            slot_event(&app, 2, 0),
+            slot_value(&app, 2, 0),
             Some(MacroCall::new(0x00, 0x95, 60, 100)),
             "channel 5 is inherited; velocity defaults to 100"
         );
@@ -4971,23 +4962,23 @@ mod tests {
         app.apply(Action::MoveRight);
         app.apply(Action::MoveRight);
         assert_eq!(app.cursor(), (0, 0, 2));
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         assert_eq!(app.mode(), Mode::Rec);
         assert_eq!(app.cursor(), (0, 0, 2));
 
-        app.handle_key(Key::new(Code::Right));
+        app.handle_key(Key::new(KeyCode::Right));
         assert_eq!(app.cursor(), (0, 1, 2), "Right selects the next track");
-        app.handle_key(Key::new(Code::Tab));
+        app.handle_key(Key::new(KeyCode::Tab));
         assert_eq!(app.cursor(), (0, 2, 2));
-        app.handle_key(Key::shift(Code::Tab));
+        app.handle_key(Key::shift(KeyCode::Tab));
         assert_eq!(app.cursor(), (0, 1, 2));
-        app.handle_key(Key::new(Code::Left));
+        app.handle_key(Key::new(KeyCode::Left));
         assert_eq!(app.cursor(), (0, 0, 2));
 
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         assert_eq!(app.mode(), Mode::Edit);
         assert_eq!(app.cursor(), (0, 0, 2), "the nibble was preserved");
-        app.handle_key(Key::new(Code::Right));
+        app.handle_key(Key::new(KeyCode::Right));
         assert_eq!(app.cursor(), (0, 0, 3), "EDIT moves by one nibble");
     }
 
@@ -4998,8 +4989,8 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
-        app.handle_key(Key::ctrl(Code::Char('r')));
+            .set_value(0, 0, note(60, 100));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         let before = app.pattern().clone();
         let cursor = app.cursor();
         let brush = (app.brush_width(), app.brush_height());
@@ -5021,7 +5012,7 @@ mod tests {
             app.apply(action);
         }
         app.handle_key(Key::ch('9'));
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.mode(), Mode::Rec);
         assert_eq!(app.pattern(), &before, "no editing action may mutate");
         assert_eq!(app.cursor(), cursor);
@@ -5035,13 +5026,13 @@ mod tests {
         for mode in [Mode::Play, Mode::Rec] {
             let mut app = app_with(4, 1);
             type_hex(&mut app, "00903C64");
-            assert_eq!(slot_event(&app, 0, 0), note(60, 100));
-            app.handle_key(Key::ctrl(Code::Char('r')));
+            assert_eq!(slot_value(&app, 0, 0), note(60, 100));
+            app.handle_key(Key::ctrl(KeyCode::Char('r')));
             app.set_mode(mode);
-            app.handle_key(Key::ctrl(Code::Char('z')));
-            assert_eq!(slot_event(&app, 0, 0), None, "{mode:?}");
-            app.handle_key(Key::ctrl(Code::Char('y')));
-            assert_eq!(slot_event(&app, 0, 0), note(60, 100), "{mode:?}");
+            app.handle_key(Key::ctrl(KeyCode::Char('z')));
+            assert_eq!(slot_value(&app, 0, 0), None, "{mode:?}");
+            app.handle_key(Key::ctrl(KeyCode::Char('y')));
+            assert_eq!(slot_value(&app, 0, 0), note(60, 100), "{mode:?}");
         }
     }
 
@@ -5051,22 +5042,22 @@ mod tests {
         app.apply(Action::MoveDown);
         app.handle_key(Key::ch('9'));
         assert_eq!(app.cursor(), (1, 0, 1));
-        app.handle_key(Key::ctrl(Code::Char('p')));
+        app.handle_key(Key::ctrl(KeyCode::Char('p')));
         assert_eq!(app.mode(), Mode::Play);
         assert_eq!(app.cursor(), (1, 0, 1));
         assert_ne!(
-            slot_event(&app, 1, 0),
+            slot_value(&app, 1, 0),
             None,
             "the partial edit was finalized, not discarded"
         );
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         assert_eq!(app.cursor(), (1, 0, 1));
 
         // Switching without a partial edit must not mutate anything.
         let mut app = app_with(4, 1);
-        app.handle_key(Key::ctrl(Code::Char('r')));
-        app.handle_key(Key::ctrl(Code::Char('e')));
-        assert_eq!(slot_event(&app, 0, 0), None);
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
+        assert_eq!(slot_value(&app, 0, 0), None);
     }
 
     #[test]
@@ -5081,7 +5072,7 @@ mod tests {
                 .unwrap()
                 .slot_mut(0, 0)
                 .unwrap();
-            slot.event = note(67, 100);
+            slot.value = note(67, 100);
             slot.offset = 3;
         }
         let backend = MockBackend::new(&["out"]);
@@ -5093,7 +5084,7 @@ mod tests {
         app.start_playback();
         app.tick_playback(25_000);
         assert_eq!(app.play_tick, 1, "one tick into row 0");
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         assert_eq!(app.mode(), Mode::Rec);
         app.handle_key(Key::ch('z'));
 
@@ -5109,7 +5100,7 @@ mod tests {
             1,
             "the intra-row offset is captured"
         );
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
         assert_eq!(
             sent.borrow().as_slice(),
             &[vec![0x90, 60, 100]],
@@ -5140,7 +5131,7 @@ mod tests {
         assert_eq!(app.play_micros, micros);
 
         type_hex(&mut app, "bpm 140");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert!(app.is_playing(), "successful command resumes playback");
         assert_eq!(app.mode(), Mode::Edit);
         assert_eq!(app.play_tick, tick, "resume keeps the exact tick");
@@ -5156,7 +5147,7 @@ mod tests {
         app.handle_key(Key::ch(':'));
         assert!(!app.is_playing());
         type_hex(&mut app, "rows 2");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert!(app.is_playing());
         let row_len = mtrak_core::timing::row_ticks(24, 4).unwrap() as u64;
         assert_eq!(app.play_end_tick, 2 * row_len, "rows change is reflected");
@@ -5174,7 +5165,7 @@ mod tests {
         let tick = app.play_tick;
         app.handle_key(Key::ch(':'));
         assert!(!app.is_playing());
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.is_playing());
         assert_eq!(app.play_tick, tick);
 
@@ -5183,18 +5174,18 @@ mod tests {
         app.start_playback();
         app.handle_key(Key::ch(':'));
         type_hex(&mut app, "not-a-command");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Command);
         assert!(app.command_failed());
         assert!(!app.is_playing());
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.is_playing());
 
         // Command mode entered while stopped never starts playback.
         let mut app = app_with(8, 1);
         app.handle_key(Key::ch(':'));
         assert!(!app.is_playing());
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(!app.is_playing());
     }
 
@@ -5203,7 +5194,7 @@ mod tests {
         let mut app = app_with(8, 1);
         app.start_playback();
         assert!(app.is_playing());
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(!app.is_playing());
 
         for mode in [Mode::Play, Mode::Rec, Mode::Edit] {
@@ -5219,7 +5210,7 @@ mod tests {
         let mut app = app_with(8, 1);
         app.apply(Action::SelectRight);
         assert!(app.selection().is_some());
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.selection().is_none());
     }
 
@@ -5230,20 +5221,20 @@ mod tests {
         app.start_playback();
         assert_eq!(app.cursor().0, 0);
         app.tick_playback(125_000);
-        assert_eq!(app.play_current_row, 1);
+        assert_eq!(app.playhead, 1);
         assert_eq!(app.cursor().0, 1, "PLAY follows the playhead");
 
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         assert_eq!(app.cursor().0, 1);
         app.tick_playback(125_000);
-        assert_eq!(app.play_current_row, 2);
+        assert_eq!(app.playhead, 2);
         assert_eq!(app.cursor().0, 2, "REC follows the playhead");
 
-        app.handle_key(Key::ctrl(Code::Char('e')));
+        app.handle_key(Key::ctrl(KeyCode::Char('e')));
         app.tick_playback(125_000);
-        assert_eq!(app.play_current_row, 3);
+        assert_eq!(app.playhead, 3);
         assert_eq!(app.cursor().0, 2, "EDIT leaves the cursor alone");
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(!app.is_playing(), "Esc stops the transport");
     }
 
@@ -5253,8 +5244,8 @@ mod tests {
         app.set_mode(Mode::Play);
         app.start_playback();
         app.tick_playback(2 * 125_000 + 1);
-        assert_eq!(app.play_current_row, 2);
-        app.handle_key(Key::new(Code::Esc));
+        assert_eq!(app.playhead, 2);
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(!app.is_playing());
         assert_eq!(app.cursor().0, 2);
     }
@@ -5290,10 +5281,10 @@ mod tests {
                 .unwrap()
                 .slot_mut(0, 0)
                 .unwrap();
-            slot.event = note(50, 10);
+            slot.value = note(50, 10);
             slot.offset = 5;
         }
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
         let slot = app
             .project
@@ -5303,7 +5294,7 @@ mod tests {
             .slot(0, 0)
             .unwrap();
         assert_eq!(slot.offset, 0);
-        assert_eq!(slot.event, note(60, 10));
+        assert_eq!(slot.value, note(60, 10));
     }
 
     #[test]
@@ -5348,11 +5339,11 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(0, 0, Some(existing));
-            app.handle_key(Key::ctrl(Code::Char('r')));
+                .set_value(0, 0, Some(existing));
+            app.handle_key(Key::ctrl(KeyCode::Char('r')));
             app.handle_key(Key::ch('z'));
             assert_eq!(
-                slot_event(&app, 0, 0),
+                slot_value(&app, 0, 0),
                 Some(expected),
                 "existing call {existing:?}"
             );
@@ -5371,8 +5362,8 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(MacroCall::new(0x00, 0x95, 72, 42)));
-        app.handle_key(Key::ctrl(Code::Char('r')));
+            .set_value(0, 0, Some(MacroCall::new(0x00, 0x95, 72, 42)));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
         assert_eq!(sent.borrow().as_slice(), &[vec![0x95, 60, 42]]);
     }
@@ -5385,7 +5376,7 @@ mod tests {
         let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
         manager.select(0).unwrap();
         app.set_midi(manager);
-        app.handle_key(Key::ctrl(Code::Char('r')));
+        app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
         assert_eq!(sent.borrow().as_slice(), &[vec![0x90, 60, 100]]);
     }
@@ -5416,7 +5407,7 @@ mod tests {
         manager.select(0).unwrap();
         app.set_midi(manager);
 
-        app.handle_key(Key::alt(Code::Char('.')));
+        app.handle_key(Key::alt(KeyCode::Char('.')));
         let messages = sent.borrow().clone();
         assert_eq!(messages.len(), 16);
         for (channel, message) in messages.iter().enumerate() {
@@ -5425,8 +5416,8 @@ mod tests {
 
         // It is a panic button: it also works away from the pattern screen.
         sent.borrow_mut().clear();
-        app.handle_key(Key::new(Code::Function(4)));
-        app.handle_key(Key::alt(Code::Char('.')));
+        app.handle_key(Key::new(KeyCode::Function(4)));
+        app.handle_key(Key::alt(KeyCode::Char('.')));
         assert_eq!(sent.borrow().len(), 16);
     }
 
@@ -5493,18 +5484,18 @@ mod tests {
         {
             let pattern = app.project.composition.pattern_mut(child).unwrap();
             pattern.resize_rows(4).unwrap();
-            pattern.set_call(0, 0, note(60, 100));
-            pattern.set_call(3, 0, note(64, 100));
+            pattern.set_value(0, 0, note(60, 100));
+            pattern.set_value(3, 0, note(64, 100));
         }
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(
+            .set_value(
                 0,
                 0,
                 Some(MacroCall::new(
-                    mtrak_core::event::macro_id::BUILTIN_TRIGGER,
+                    mtrak_core::macros::BUILTIN_TRIGGER,
                     child.value(),
                     0,
                     0,
@@ -5540,7 +5531,7 @@ mod tests {
     #[test]
     fn enter_on_an_empty_cell_does_nothing() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Edit);
     }
 
@@ -5551,7 +5542,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
@@ -5569,22 +5560,22 @@ mod tests {
         app.track = 0;
         app.nibble = 0;
         app.apply(Action::Paste);
-        assert_eq!(slot_event(&app, 2, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(60, 100));
         assert_eq!(app.pattern().slot(2, 0).unwrap().offset, 3);
     }
 
     #[test]
     fn chooser_module_copy_paste_is_type_specific() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         app.select_module(0x40);
         app.handle_key(Key::ch('X'));
         app.apply(Action::OpenChooser);
         app.chooser.as_mut().unwrap().cursor = 0x40;
-        app.handle_key(Key::ctrl(Code::Char('c')));
+        app.handle_key(Key::ctrl(KeyCode::Char('c')));
         app.chooser.as_mut().unwrap().cursor = 0x41;
-        app.handle_key(Key::ctrl(Code::Char('v')));
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::ctrl(KeyCode::Char('v')));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.module_source(0x41).unwrap().contains('X'));
         // A pattern clipboard cannot be pasted into a module cell.
         app.apply(Action::OpenChooser);
@@ -5596,21 +5587,21 @@ mod tests {
                 .unwrap()
                 .clone(),
         ));
-        app.handle_key(Key::ctrl(Code::Char('v')));
+        app.handle_key(Key::ctrl(KeyCode::Char('v')));
         assert!(app.module_source(0x42).is_none());
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
     }
 
     #[test]
     fn per_module_undo_histories_are_isolated() {
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(4)));
+        app.handle_key(Key::new(KeyCode::Function(4)));
         app.select_module(0x40);
         app.handle_key(Key::ch('A'));
         app.select_module(0x41);
         app.handle_key(Key::ch('B'));
         app.select_module(0x40);
-        app.handle_key(Key::ctrl(Code::Char('z')));
+        app.handle_key(Key::ctrl(KeyCode::Char('z')));
         assert!(!app.module_source(0x40).unwrap().contains('A'));
         assert!(app.module_source(0x41).unwrap().contains('B'));
     }
@@ -5623,13 +5614,13 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.apply(Action::OpenChooser);
         app.chooser.as_mut().unwrap().cursor = 0;
-        app.handle_key(Key::ctrl(Code::Char('c')));
+        app.handle_key(Key::ctrl(KeyCode::Char('c')));
         app.chooser.as_mut().unwrap().cursor = 0x10;
-        app.handle_key(Key::ctrl(Code::Char('v')));
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::ctrl(KeyCode::Char('v')));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert!(app.pattern_exists(0x10));
     }
 
@@ -6003,7 +5994,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         // A one-nibble brush on the first nibble of the data byte acts on the
         // whole `3C` byte.
         app.nibble = 2;
@@ -6039,16 +6030,16 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.nibble = 2;
         app.apply(Action::ClearBlock);
         assert_eq!(
-            slot_event(&app, 0, 0),
+            slot_value(&app, 0, 0),
             Some(MacroCall::new(0x00, 0x00, 60, 100))
         );
         // Undo restores the original event.
         app.apply(Action::Undo);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
     }
 
     #[test]
@@ -6058,7 +6049,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(2, 0, note(60, 100));
+            .set_value(2, 0, note(60, 100));
         // Copy an empty cell with an eight-nibble brush.
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
@@ -6066,7 +6057,7 @@ mod tests {
         app.row = 2;
         app.apply(Action::Paste);
         assert_eq!(
-            slot_event(&app, 2, 0),
+            slot_value(&app, 2, 0),
             Some(MacroCall::new(0x00, 0x00, 0x00, 0x00)),
             "in-rectangle blanks paste as explicit zeroes"
         );
@@ -6081,7 +6072,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Copy);
@@ -6089,7 +6080,7 @@ mod tests {
         app.row = 2;
         app.nibble = 0;
         app.apply(Action::Paste);
-        assert_eq!(slot_event(&app, 2, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(60, 100));
         assert_eq!(app.pattern().slot(2, 0).unwrap().offset, 0);
 
         // Copy with offsets visible, paste with offsets hidden: offset nibbles
@@ -6099,7 +6090,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         set_offset(&mut app, 0, 0, 3);
         app.apply(Action::ToggleOffsets);
         app.brush_width = BrushWidth::Twelve;
@@ -6108,7 +6099,7 @@ mod tests {
         app.row = 2;
         app.nibble = 0;
         app.apply(Action::Paste);
-        assert_eq!(slot_event(&app, 2, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 2, 0), note(60, 100));
         assert_eq!(app.pattern().slot(2, 0).unwrap().offset, 0);
     }
 
@@ -6119,7 +6110,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.apply(Action::BrushWider);
         app.apply(Action::BrushWider);
         app.apply(Action::Copy);
@@ -6130,11 +6121,11 @@ mod tests {
         app.apply(Action::SelectRight);
         app.apply(Action::Paste);
         assert_eq!(
-            slot_event(&app, 2, 0),
+            slot_value(&app, 2, 0),
             Some(MacroCall::new(0x00, 0x00, 0x00, 0x00))
         );
         assert!(app.selection().is_none(), "paste clears the selection");
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100), "source unchanged");
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100), "source unchanged");
     }
 
     #[test]
@@ -6144,7 +6135,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::Copy);
         assert!(app.selection().is_some(), "copy preserves the selection");
@@ -6159,17 +6150,17 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.project
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 1, note(62, 100));
+            .set_value(0, 1, note(62, 100));
         // A one-byte selection at the first track still shifts the whole cell.
         app.apply(Action::SelectRight);
         app.apply(Action::InsertBlock);
-        assert_eq!(slot_event(&app, 1, 0), note(60, 100));
-        assert_eq!(slot_event(&app, 0, 1), note(62, 100), "track 1 unmoved");
+        assert_eq!(slot_value(&app, 1, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 1), note(62, 100), "track 1 unmoved");
         let expanded = bounds(&app);
         assert_eq!(
             (expanded.left, expanded.right),
@@ -6316,10 +6307,10 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(1, 0, note(60, 100));
+            .set_value(1, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::BackspaceBlock);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
         assert_eq!((bounds(&app).left, bounds(&app).right), (0, 7));
 
         let mut app = app_with(4, 2);
@@ -6327,10 +6318,10 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(1, 0, note(60, 100));
+            .set_value(1, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::DeleteBlock);
-        assert_eq!(slot_event(&app, 0, 0), note(60, 100));
+        assert_eq!(slot_value(&app, 0, 0), note(60, 100));
         assert_eq!((bounds(&app).left, bounds(&app).right), (0, 7));
     }
 
@@ -6341,11 +6332,11 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.nibble = 2;
         app.apply(Action::ClearBlock);
         assert_eq!(
-            slot_event(&app, 0, 0),
+            slot_value(&app, 0, 0),
             Some(MacroCall::new(0x00, 0x00, 60, 100))
         );
         let bytes = mtrak_midi_io::smf::save_project(&app.project, None).unwrap();
@@ -6358,7 +6349,7 @@ mod tests {
                 .unwrap()
                 .slot(0, 0)
                 .unwrap()
-                .event,
+                .value,
             Some(MacroCall::new(0x00, 0x00, 60, 100)),
             "partial operations remain canonical through save/load"
         );
@@ -6371,11 +6362,11 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.nibble = 2;
         app.apply(Action::Cut);
         assert_eq!(
-            slot_event(&app, 0, 0),
+            slot_value(&app, 0, 0),
             Some(MacroCall::new(0x00, 0x00, 60, 100))
         );
         assert!(!app.clipboard.is_empty());
@@ -6387,7 +6378,7 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, note(60, 100));
+            .set_value(0, 0, note(60, 100));
         app.apply(Action::SelectRight);
         app.apply(Action::ClearBlock);
         assert!(app.selection().is_none());
@@ -6401,17 +6392,17 @@ mod tests {
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(1, 0, note(60, 100));
+                .set_value(1, 0, note(60, 100));
             app.project
                 .composition
                 .pattern_mut(PatternId(0))
                 .unwrap()
-                .set_call(1, 1, note(62, 100));
+                .set_value(1, 1, note(62, 100));
             // A two-nibble brush only covers part of track 0's cell.
             app.apply(Action::BrushWider);
             app.apply(action);
-            assert_eq!(slot_event(&app, 0, 0), note(60, 100), "{action:?}");
-            assert_eq!(slot_event(&app, 1, 1), note(62, 100), "track 1 unmoved");
+            assert_eq!(slot_value(&app, 0, 0), note(60, 100), "{action:?}");
+            assert_eq!(slot_value(&app, 1, 1), note(62, 100), "track 1 unmoved");
         }
     }
 
@@ -6435,7 +6426,7 @@ mod tests {
 
         let mut app = app_with(4, 2);
         app.set_path(canonical_song.clone());
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         assert_eq!(app.screen(), Screen::Browser);
         let browser = app.browser().unwrap();
         assert_eq!(browser.directory(), canonical_dir);
@@ -6448,9 +6439,9 @@ mod tests {
         assert_eq!(app.browser().unwrap().filter(), "song");
         assert_eq!(app.browser().unwrap().selected(), Some("song.mid"));
 
-        app.handle_key(Key::new(Code::Function(3)));
+        app.handle_key(Key::new(KeyCode::Function(3)));
         assert_eq!(app.screen(), Screen::Pattern);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         let browser = app.browser().unwrap();
         assert_eq!(browser.directory(), canonical_dir);
         assert_eq!(browser.filter(), "song");
@@ -6470,9 +6461,9 @@ mod tests {
         std::env::set_current_dir(&dir).unwrap();
 
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         assert_eq!(app.browser().unwrap().selected(), Some("song.mid"));
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.screen(), Screen::Pattern);
         assert_eq!(app.path(), Some(canonical_song.as_path()));
         assert_eq!(std::env::current_dir().unwrap(), canonical_dir);
@@ -6490,21 +6481,21 @@ mod tests {
         std::env::set_current_dir(&dir).unwrap();
 
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         assert_eq!(app.browser().unwrap().selected(), Some("notes.txt"));
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.screen(), Screen::Browser);
         assert!(app.path().is_none());
         assert_eq!(app.browser().unwrap().selected(), Some("notes.txt"));
-        app.handle_key(Key::new(Code::Right));
+        app.handle_key(Key::new(KeyCode::Right));
         assert_eq!(app.screen(), Screen::Browser);
         assert!(app.path().is_none());
 
         std::fs::write(dir.join("broken.mid"), b"MThd").unwrap();
         app.browser.as_mut().unwrap().refresh().unwrap();
-        app.handle_key(Key::new(Code::Home));
+        app.handle_key(Key::new(KeyCode::Home));
         assert_eq!(app.browser().unwrap().selected(), Some("broken.mid"));
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.screen(), Screen::Browser, "a load failure stays put");
         assert!(app.path().is_none());
         assert!(app.message().is_some_and(|message| message.is_error));
@@ -6524,25 +6515,25 @@ mod tests {
         let canonical_dir = std::fs::canonicalize(&dir).unwrap();
 
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         assert_eq!(app.browser().unwrap().selected(), Some("alpha"));
-        app.handle_key(Key::new(Code::Right));
+        app.handle_key(Key::new(KeyCode::Right));
         assert_eq!(
             app.browser().unwrap().directory(),
             canonical_dir.join("alpha")
         );
         assert_eq!(app.browser().unwrap().selected(), Some("inner.mid"));
-        app.handle_key(Key::new(Code::Left));
+        app.handle_key(Key::new(KeyCode::Left));
         assert_eq!(app.browser().unwrap().directory(), canonical_dir);
         assert_eq!(app.browser().unwrap().selected(), Some("alpha"));
-        app.handle_key(Key::new(Code::Down));
+        app.handle_key(Key::new(KeyCode::Down));
         assert_eq!(app.browser().unwrap().selected(), Some("beta"));
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(
             app.browser().unwrap().directory(),
             canonical_dir.join("beta")
         );
-        app.handle_key(Key::new(Code::Left));
+        app.handle_key(Key::new(KeyCode::Left));
         assert_eq!(app.browser().unwrap().selected(), Some("beta"));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6558,34 +6549,34 @@ mod tests {
         std::env::set_current_dir(&dir).unwrap();
 
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(2)));
-        app.handle_key(Key::new(Code::Down));
+        app.handle_key(Key::new(KeyCode::Function(2)));
+        app.handle_key(Key::new(KeyCode::Down));
         assert_eq!(app.browser().unwrap().selected(), Some("beta.mid"));
-        app.handle_key(Key::new(Code::Up));
+        app.handle_key(Key::new(KeyCode::Up));
         assert_eq!(app.browser().unwrap().selected(), Some("alpha song.mid"));
 
         for ch in "alpha song".chars() {
             app.handle_key(Key::ch(ch));
         }
         assert_eq!(app.browser().unwrap().filter(), "alpha song");
-        app.handle_key(Key::alt(Code::Backspace));
+        app.handle_key(Key::alt(KeyCode::Backspace));
         assert_eq!(app.browser().unwrap().filter(), "alpha ");
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.browser().unwrap().filter(), "alpha");
 
         app.handle_key(Key::ch(':'));
         assert_eq!(app.mode(), Mode::Edit, "a non-empty filter takes the colon");
         assert_eq!(app.browser().unwrap().filter(), "alpha:");
-        app.handle_key(Key::new(Code::Backspace));
+        app.handle_key(Key::new(KeyCode::Backspace));
         assert_eq!(app.browser().unwrap().filter(), "alpha");
 
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert_eq!(app.browser().unwrap().filter(), "");
         assert_eq!(app.mode(), Mode::Edit);
         assert_eq!(app.screen(), Screen::Browser);
         app.handle_key(Key::ch(':'));
         assert_eq!(app.mode(), Mode::Command);
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert_eq!(app.screen(), Screen::Browser);
     }
 
@@ -6601,14 +6592,14 @@ mod tests {
         let canonical_song = std::fs::canonicalize(&song).unwrap();
 
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         app.handle_key(Key::ch(':'));
         assert_eq!(app.mode(), Mode::Command, "colon opens command mode");
         for ch in "w written.mid".chars() {
             app.handle_key(Key::ch(ch));
         }
         assert_eq!(app.input_text(), "w written.mid");
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.mode(), Mode::Edit, "command mode closes");
         assert_eq!(app.screen(), Screen::Browser);
         let written = canonical_dir.join("written.mid");
@@ -6625,7 +6616,7 @@ mod tests {
         for ch in "r nested/song.mid".chars() {
             app.handle_key(Key::ch(ch));
         }
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.screen(), Screen::Pattern);
         assert_eq!(app.path(), Some(canonical_song.as_path()));
         assert_eq!(
@@ -6635,7 +6626,7 @@ mod tests {
 
         // Reopening F2 restores the browser's directory as the cwd even though
         // :r loaded a file from elsewhere.
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         assert_eq!(app.browser().unwrap().directory(), canonical_dir);
         assert_eq!(std::env::current_dir().unwrap(), canonical_dir);
     }
@@ -6650,12 +6641,12 @@ mod tests {
         let canonical_dir = std::fs::canonicalize(&dir).unwrap();
 
         let mut app = app_with(4, 2);
-        app.handle_key(Key::new(Code::Function(2)));
+        app.handle_key(Key::new(KeyCode::Function(2)));
         app.handle_key(Key::ch(':'));
         for ch in "w first.mid".chars() {
             app.handle_key(Key::ch(ch));
         }
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         let first = canonical_dir.join("first.mid");
         assert_eq!(
             app.path(),
@@ -6668,20 +6659,20 @@ mod tests {
         for ch in "w missing/fail.mid".chars() {
             app.handle_key(Key::ch(ch));
         }
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(app.screen(), Screen::Browser);
         assert!(app.message().is_some_and(|message| message.is_error));
         assert_eq!(app.path(), Some(first.as_path()));
         assert!(!canonical_dir.join("missing").exists());
 
-        app.handle_key(Key::new(Code::Esc));
+        app.handle_key(Key::new(KeyCode::Esc));
         assert_eq!(app.mode(), Mode::Edit);
-        app.handle_key(Key::new(Code::Down));
-        app.handle_key(Key::new(Code::Right));
+        app.handle_key(Key::new(KeyCode::Down));
+        app.handle_key(Key::new(KeyCode::Right));
         assert_eq!(std::env::current_dir().unwrap(), canonical_dir.join("sub"));
         app.handle_key(Key::ch(':'));
         app.handle_key(Key::ch('w'));
-        app.handle_key(Key::new(Code::Enter));
+        app.handle_key(Key::new(KeyCode::Enter));
         assert_eq!(
             app.path(),
             Some(first.as_path()),
@@ -6705,7 +6696,7 @@ mod tests {
         }
     }
 
-    impl MacroSource for FakeSource {
+    impl MacroHost for FakeSource {
         fn factory(&self) -> Option<Box<dyn MacroFactory>> {
             None
         }
@@ -6730,15 +6721,15 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(MacroCall::new(0x41, 0x12, 0x34, 0x56)));
-        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Text(
+            .set_value(0, 0, Some(MacroCall::new(0x41, 0x12, 0x34, 0x56)));
+        app.set_macro_host(Box::new(FakeSource::new(DisplayResult::Text(
             "ABCDEF".to_string(),
         ))));
-        assert_eq!(app.cell_display(0, 0), "41ABCDEF");
-        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Text(
+        assert_eq!(app.cell_text(0, 0), "41ABCDEF");
+        app.set_macro_host(Box::new(FakeSource::new(DisplayResult::Text(
             "AB".to_string(),
         ))));
-        assert_eq!(app.cell_display(0, 0), "41AB····");
+        assert_eq!(app.cell_text(0, 0), "41AB····");
     }
 
     #[test]
@@ -6748,17 +6739,17 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(0, 0, Some(MacroCall::new(0x41, 0x12, 0x34, 0x56)));
+            .set_value(0, 0, Some(MacroCall::new(0x41, 0x12, 0x34, 0x56)));
         // Too wide: three fire markers occupy exactly six cells.
-        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Text(
+        app.set_macro_host(Box::new(FakeSource::new(DisplayResult::Text(
             "ABCDEFG".to_string(),
         ))));
-        assert_eq!(app.cell_display(0, 0), "41🔥🔥🔥");
-        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::Error)));
-        assert_eq!(app.cell_display(0, 0), "41🔥🔥🔥");
+        assert_eq!(app.cell_text(0, 0), "41🔥🔥🔥");
+        app.set_macro_host(Box::new(FakeSource::new(DisplayResult::Error)));
+        assert_eq!(app.cell_text(0, 0), "41🔥🔥🔥");
         // No display falls back to the raw argument bytes.
-        app.set_macro_source(Box::new(FakeSource::new(DisplayResult::NoDisplay)));
-        assert_eq!(app.cell_display(0, 0), "41123456");
+        app.set_macro_host(Box::new(FakeSource::new(DisplayResult::NoDisplay)));
+        assert_eq!(app.cell_text(0, 0), "41123456");
     }
 
     #[test]
@@ -6768,13 +6759,13 @@ mod tests {
             .composition
             .pattern_mut(PatternId(0))
             .unwrap()
-            .set_call(1, 1, Some(MacroCall::new(0x41, 0, 0, 0)));
+            .set_value(1, 1, Some(MacroCall::new(0x41, 0, 0, 0)));
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        app.set_macro_source(Box::new(FakeSource {
+        app.set_macro_host(Box::new(FakeSource {
             result: DisplayResult::NoDisplay,
             seen: seen.clone(),
         }));
-        app.cell_display(1, 1);
+        app.cell_text(1, 1);
         let seen = seen.borrow();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].track, 1);

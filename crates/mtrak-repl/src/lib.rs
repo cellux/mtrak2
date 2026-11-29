@@ -25,13 +25,13 @@ pub use session::ReplSession;
 #[cfg(test)]
 mod tests {
     use mtrak_core::composition::{Composition, PatternId};
-    use mtrak_midi_io::TrackerProject;
+    use mtrak_midi_io::Project;
     use mtrak_tui::App;
 
     use super::*;
 
     fn test_app() -> App {
-        App::new(TrackerProject::new(Composition::new()))
+        App::new(Project::new(Composition::new()))
     }
 
     fn eval_string(session: &mut ReplSession, app: &mut App, source: &str) -> String {
@@ -157,7 +157,7 @@ mod tests {
         let mut app = test_app();
         let mut session = ReplSession::new().unwrap();
         let keys = eval_string(&mut session, &mut app, "(mtrak.settings.keys)");
-        for key in ["root", "scale", "modal-degree"] {
+        for key in ["root", "scale", "shift"] {
             assert!(keys.contains(key), "{keys}");
         }
         let kinds = eval_string(&mut session, &mut app, "(mtrak.events.kinds)");
@@ -862,15 +862,15 @@ mod tests {
 
     use mtrak_engine::macros::MacroFactory;
     use mtrak_engine::runtime::{MacroLimits, MacroRuntime, RuntimeMacroFactory};
-    use mtrak_tui::{MacroSource, ProjectCommand};
+    use mtrak_tui::{MacroHost, ProjectCommand};
 
-    struct TestMacroSource {
+    struct TestMacroHost {
         runtime: MacroRuntime,
     }
 
-    impl TestMacroSource {
-        fn build(project: &TrackerProject) -> (Self, Vec<ProjectCommand>) {
-            let mut source = TestMacroSource {
+    impl TestMacroHost {
+        fn build(project: &Project) -> (Self, Vec<ProjectCommand>) {
+            let mut source = TestMacroHost {
                 runtime: MacroRuntime::new(MacroLimits::default()).unwrap(),
             };
             let commands = source.reload(&project.modules).unwrap();
@@ -878,7 +878,7 @@ mod tests {
         }
     }
 
-    impl MacroSource for TestMacroSource {
+    impl MacroHost for TestMacroHost {
         fn factory(&self) -> Option<Box<dyn MacroFactory>> {
             Some(Box::new(RuntimeMacroFactory::new(self.runtime.clone())))
         }
@@ -888,11 +888,11 @@ mod tests {
             modules: &BTreeMap<u8, String>,
         ) -> Result<Vec<ProjectCommand>, String> {
             let runtime = MacroRuntime::new(MacroLimits::default()).map_err(|e| e.to_string())?;
-            if let Some(source) = modules.get(&mtrak_core::modules::SETUP) {
+            if let Some(source) = modules.get(&mtrak_core::macros::SETUP) {
                 runtime.run_setup(source).map_err(|e| e.to_string())?;
             }
             for (id, source) in modules {
-                if *id != mtrak_core::modules::SETUP {
+                if *id != mtrak_core::macros::SETUP {
                     runtime.set_module_source(*id, source);
                 }
             }
@@ -911,11 +911,11 @@ mod tests {
     }
 
     fn test_app_with_macros() -> App {
-        let project = TrackerProject::new(Composition::new());
-        let (source, commands) = TestMacroSource::build(&project);
+        let project = Project::new(Composition::new());
+        let (source, commands) = TestMacroHost::build(&project);
         let mut app = App::new(project);
         app.set_project_commands(commands);
-        app.set_macro_source(Box::new(source));
+        app.set_macro_host(Box::new(source));
         app
     }
 }

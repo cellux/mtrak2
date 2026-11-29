@@ -6,7 +6,7 @@
 
 /// A logical key code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Code {
+pub enum KeyCode {
     /// A printable character.
     Char(char),
     /// Enter/Return.
@@ -45,7 +45,7 @@ pub enum Code {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Key {
     /// The logical key.
-    pub code: Code,
+    pub code: KeyCode,
     /// Whether Control was held.
     pub ctrl: bool,
     /// Whether Shift was held.
@@ -56,7 +56,7 @@ pub struct Key {
 
 impl Key {
     /// A plain key with no modifiers.
-    pub fn new(code: Code) -> Self {
+    pub fn new(code: KeyCode) -> Self {
         Key {
             code,
             ctrl: false,
@@ -66,7 +66,7 @@ impl Key {
     }
 
     /// A Control-modified key.
-    pub fn ctrl(code: Code) -> Self {
+    pub fn ctrl(code: KeyCode) -> Self {
         Key {
             code,
             ctrl: true,
@@ -76,7 +76,7 @@ impl Key {
     }
 
     /// A Shift-modified key.
-    pub fn shift(code: Code) -> Self {
+    pub fn shift(code: KeyCode) -> Self {
         Key {
             code,
             ctrl: false,
@@ -86,7 +86,7 @@ impl Key {
     }
 
     /// A Control+Shift-modified key.
-    pub fn ctrl_shift(code: Code) -> Self {
+    pub fn ctrl_shift(code: KeyCode) -> Self {
         Key {
             code,
             ctrl: true,
@@ -96,7 +96,7 @@ impl Key {
     }
 
     /// An Alt-modified key.
-    pub fn alt(code: Code) -> Self {
+    pub fn alt(code: KeyCode) -> Self {
         Key {
             code,
             ctrl: false,
@@ -107,7 +107,7 @@ impl Key {
 
     /// A plain character key.
     pub fn ch(c: char) -> Self {
-        Key::new(Code::Char(c))
+        Key::new(KeyCode::Char(c))
     }
 }
 
@@ -221,7 +221,7 @@ pub enum Action {
 /// Maps a key to its action, if any (see `PLAN.md` §2.10).
 pub fn lookup(key: Key) -> Option<Action> {
     use Action as A;
-    use Code::*;
+    use KeyCode::*;
     // Alt-modified bindings: unlike Ctrl-Enter or Ctrl-. these are
     // distinguishable from the plain keys in every common terminal.
     if key.alt {
@@ -294,82 +294,95 @@ mod tests {
 
     #[test]
     fn default_bindings_match_the_spec() {
-        assert_eq!(lookup(Key::ctrl(Code::Char('q'))), Some(Action::Quit));
-        assert_eq!(lookup(Key::new(Code::Left)), Some(Action::MoveLeft));
-        assert_eq!(lookup(Key::new(Code::PageUp)), Some(Action::PageUp));
-        assert_eq!(lookup(Key::ctrl(Code::Home)), Some(Action::TopLeft));
-        assert_eq!(lookup(Key::new(Code::Tab)), Some(Action::NextTrack));
-        assert_eq!(lookup(Key::shift(Code::Tab)), Some(Action::PrevTrack));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('q'))), Some(Action::Quit));
+        assert_eq!(lookup(Key::new(KeyCode::Left)), Some(Action::MoveLeft));
+        assert_eq!(lookup(Key::new(KeyCode::PageUp)), Some(Action::PageUp));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Home)), Some(Action::TopLeft));
+        assert_eq!(lookup(Key::new(KeyCode::Tab)), Some(Action::NextTrack));
+        assert_eq!(lookup(Key::shift(KeyCode::Tab)), Some(Action::PrevTrack));
         assert_eq!(
-            lookup(Key::ctrl_shift(Code::Right)),
+            lookup(Key::ctrl_shift(KeyCode::Right)),
             Some(Action::TrackInsert)
         );
-        assert_eq!(lookup(Key::ctrl(Code::Right)), Some(Action::BrushWider));
-        assert_eq!(lookup(Key::ctrl(Code::Down)), Some(Action::BrushTaller));
-        assert_eq!(lookup(Key::shift(Code::Down)), Some(Action::SelectDown));
-        assert_eq!(lookup(Key::new(Code::Insert)), Some(Action::InsertBlock));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Right)), Some(Action::BrushWider));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Down)), Some(Action::BrushTaller));
+        assert_eq!(lookup(Key::shift(KeyCode::Down)), Some(Action::SelectDown));
+        assert_eq!(lookup(Key::new(KeyCode::Insert)), Some(Action::InsertBlock));
         assert_eq!(
-            lookup(Key::ctrl_shift(Code::Down)),
+            lookup(Key::ctrl_shift(KeyCode::Down)),
             Some(Action::InsertBlock)
         );
-        assert_eq!(lookup(Key::new(Code::Delete)), Some(Action::DeleteBlock));
-        assert_eq!(lookup(Key::ctrl_shift(Code::Up)), Some(Action::DeleteBlock));
+        assert_eq!(lookup(Key::new(KeyCode::Delete)), Some(Action::DeleteBlock));
         assert_eq!(
-            lookup(Key::new(Code::Backspace)),
+            lookup(Key::ctrl_shift(KeyCode::Up)),
+            Some(Action::DeleteBlock)
+        );
+        assert_eq!(
+            lookup(Key::new(KeyCode::Backspace)),
             Some(Action::BackspaceBlock)
         );
         assert_eq!(lookup(Key::ch('.')), Some(Action::ClearBlock));
-        assert_eq!(lookup(Key::ctrl(Code::Char('x'))), Some(Action::Cut));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('x'))), Some(Action::Cut));
         assert_eq!(lookup(Key::ch(' ')), Some(Action::TogglePlay));
         assert_eq!(
-            lookup(Key::new(Code::Function(7))),
+            lookup(Key::new(KeyCode::Function(7))),
             Some(Action::TransposeDown)
         );
         assert_eq!(
-            lookup(Key::new(Code::Function(8))),
+            lookup(Key::new(KeyCode::Function(8))),
             Some(Action::TransposeUp)
         );
         assert_eq!(lookup(Key::ch('S')), Some(Action::SetStartRow));
         assert_eq!(lookup(Key::ch('s')), None, "lowercase s is a piano key");
         assert_eq!(lookup(Key::ch(':')), Some(Action::CommandMode));
-        assert_eq!(lookup(Key::ctrl(Code::Char('p'))), Some(Action::PlayMode));
-        assert_eq!(lookup(Key::ctrl(Code::Char('r'))), Some(Action::RecMode));
-        assert_eq!(lookup(Key::ctrl(Code::Char('e'))), Some(Action::EditMode));
         assert_eq!(
-            lookup(Key::alt(Code::Char('0'))),
+            lookup(Key::ctrl(KeyCode::Char('p'))),
+            Some(Action::PlayMode)
+        );
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('r'))), Some(Action::RecMode));
+        assert_eq!(
+            lookup(Key::ctrl(KeyCode::Char('e'))),
+            Some(Action::EditMode)
+        );
+        assert_eq!(
+            lookup(Key::alt(KeyCode::Char('0'))),
             Some(Action::SetRecordStep(0))
         );
         assert_eq!(
-            lookup(Key::alt(Code::Char('9'))),
+            lookup(Key::alt(KeyCode::Char('9'))),
             Some(Action::SetRecordStep(9))
         );
-        assert_eq!(lookup(Key::ctrl(Code::Char('z'))), Some(Action::Undo));
-        assert_eq!(lookup(Key::ctrl(Code::Char('y'))), Some(Action::Redo));
-        assert_eq!(lookup(Key::ctrl(Code::Char('s'))), Some(Action::Save));
-        assert_eq!(lookup(Key::new(Code::Enter)), None, "event editor removed");
-        assert_eq!(lookup(Key::alt(Code::Enter)), Some(Action::OpenChooser));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('z'))), Some(Action::Undo));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('y'))), Some(Action::Redo));
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('s'))), Some(Action::Save));
         assert_eq!(
-            lookup(Key::new(Code::Function(1))),
+            lookup(Key::new(KeyCode::Enter)),
+            None,
+            "event editor removed"
+        );
+        assert_eq!(lookup(Key::alt(KeyCode::Enter)), Some(Action::OpenChooser));
+        assert_eq!(
+            lookup(Key::new(KeyCode::Function(1))),
             Some(Action::HelpScreen)
         );
         assert_eq!(
-            lookup(Key::new(Code::Function(2))),
+            lookup(Key::new(KeyCode::Function(2))),
             Some(Action::FileBrowserScreen)
         );
         assert_eq!(
-            lookup(Key::new(Code::Function(3))),
+            lookup(Key::new(KeyCode::Function(3))),
             Some(Action::PatternScreen)
         );
         assert_eq!(
-            lookup(Key::new(Code::Function(4))),
+            lookup(Key::new(KeyCode::Function(4))),
             Some(Action::CodeScreen)
         );
     }
 
     #[test]
     fn removed_note_and_follow_bindings_have_no_action() {
-        assert_eq!(lookup(Key::ctrl(Code::Char('n'))), None);
-        assert_eq!(lookup(Key::ctrl(Code::Char('f'))), None);
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('n'))), None);
+        assert_eq!(lookup(Key::ctrl(KeyCode::Char('f'))), None);
         assert_eq!(lookup(Key::ch('N')), None);
     }
 }

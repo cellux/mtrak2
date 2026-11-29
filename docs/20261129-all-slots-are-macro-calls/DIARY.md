@@ -204,3 +204,29 @@ Removed code that the redesign left unused, and tightened a few names:
   stale `event` local in `cell_display` to `field`.
 
 `make verify` (fmt-check + clippy `-D warnings` + workspace tests) is green.
+
+## 2026-11-29 — Terminology unification
+
+Applied the agreed term review (see D9). The mechanical renames were:
+
+- `mtrak_core::macros` now merges `event::macro_id` + `modules`; `SETUP` exists
+  once, and `is_builtin`/`builtin_source` replace their `*_module` twins.
+- `Instance` → `PatternInstance`; `RegisteredCommand` → `ProjectCommand` (TUI
+  re-exports the engine type); `MacroSource` → `MacroHost`;
+  `MacroRuntimeSource` → `MacroRuntimeHost`.
+- `Slot.event`/`CellEdit.event`/`EVENT_NIBBLES`/`try_call`/`finalize_call`/
+  `event_text`/`call_nibbles`/`slot_event` → `value`/`VALUE_NIBBLES`/
+  `try_value`/`finalize_value`/`value_text`/`value_nibbles`/`slot_value`.
+- `TrackerProject` → `Project`; `metadata` → `project_metadata`;
+  `MetadataChunk`/`MetadataError`/`parse_metadata_chunk` → `ProjectChunk`/
+  `ProjectMetadataError`/`parse_project_chunk`.
+- `LongDispatcher` → `LongEventTable`; `cell_display` → `cell_text`;
+  `play_row`/`play_current_row` → `playhead_row`/`playhead`.
+- `Code` → `KeyCode` (crossterm's is aliased `CtKeyCode`); `modal_degree` →
+  `shift`, `:mode`/`:m` → `:shift`/`:sh`, `SettingChange::ModalDegree` →
+  `Shift`.
+- `EffectiveSettings`/`effective_settings` removed in favour of
+  `Settings`/`global_settings()`; "workspace" prose → "screen"; slot/cell,
+  main/root, track, and LPB docs clarified.
+
+`make verify` (fmt-check + clippy `-D warnings` + workspace tests) is green.

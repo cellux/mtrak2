@@ -385,39 +385,6 @@ impl MetaEvent {
     }
 }
 
-/// Tracker-specific macro identifier ranges.
-pub mod macro_id {
-    /// The setup/library module plus the implicit raw-MIDI bridge.
-    pub const SETUP: u8 = 0x00;
-    /// The built-in pattern-trigger macro.
-    pub const BUILTIN_TRIGGER: u8 = 0x01;
-    /// The built-in Q8.8 tempo shorthand macro.
-    pub const BUILTIN_TEMPO: u8 = 0x02;
-    /// The lowest built-in macro ID.
-    pub const BUILTIN_MIN: u8 = 0x01;
-    /// The highest built-in macro ID.
-    pub const BUILTIN_MAX: u8 = 0x3F;
-    /// The lowest user macro ID.
-    pub const USER_MIN: u8 = 0x40;
-    /// The highest user macro ID.
-    pub const USER_MAX: u8 = 0xFF;
-
-    /// Whether `id` is in the built-in range.
-    pub fn is_builtin(id: u8) -> bool {
-        (BUILTIN_MIN..=BUILTIN_MAX).contains(&id)
-    }
-
-    /// Whether `id` is in the user-authorable range.
-    pub fn is_user(id: u8) -> bool {
-        (USER_MIN..=USER_MAX).contains(&id)
-    }
-
-    /// Whether `id` names a built-in that v1 defines.
-    pub fn is_defined_builtin(id: u8) -> bool {
-        id == BUILTIN_TRIGGER || id == BUILTIN_TEMPO
-    }
-}
-
 /// A tracker macro invocation: one ID and three uniform argument bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MacroCall {
@@ -745,7 +712,7 @@ mod tests {
 
     #[test]
     fn macro_calls_expose_exactly_three_arguments() {
-        let call = MacroCall::new(macro_id::BUILTIN_TRIGGER, 0x05, 0x00, 0x7F);
+        let call = MacroCall::new(crate::macros::BUILTIN_TRIGGER, 0x05, 0x00, 0x7F);
         assert_eq!(call.args(), [0x05, 0x00, 0x7F]);
         assert_eq!(call.bytes(), [0x01, 0x05, 0x00, 0x7F]);
         assert_eq!(MacroCall::from_bytes(call.bytes()), call);
@@ -753,16 +720,17 @@ mod tests {
 
     #[test]
     fn macro_id_ranges_match_the_spec() {
-        assert!(macro_id::is_builtin(0x01));
-        assert!(macro_id::is_defined_builtin(0x01));
-        assert!(macro_id::is_defined_builtin(0x02));
-        assert!(!macro_id::is_defined_builtin(0x03));
-        assert!(macro_id::is_user(0x40));
-        assert!(macro_id::is_user(0x7F));
-        assert!(macro_id::is_user(0x80));
-        assert!(macro_id::is_user(0xFF));
-        assert!(!macro_id::is_user(macro_id::SETUP));
-        assert!(!macro_id::is_builtin(macro_id::SETUP));
+        use crate::macros;
+        assert!(macros::is_builtin(0x01));
+        assert!(macros::is_defined_builtin(0x01));
+        assert!(macros::is_defined_builtin(0x02));
+        assert!(!macros::is_defined_builtin(0x03));
+        assert!(macros::is_user(0x40));
+        assert!(macros::is_user(0x7F));
+        assert!(macros::is_user(0x80));
+        assert!(macros::is_user(0xFF));
+        assert!(!macros::is_user(macros::SETUP));
+        assert!(!macros::is_builtin(macros::SETUP));
     }
 
     #[test]

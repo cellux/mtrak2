@@ -30,7 +30,7 @@ pub const NAMESPACES: &[&str] = &[
 ];
 
 /// The settings keys accepted by `mtrak.settings`.
-pub const SETTING_KEYS: &[&str] = &["root", "scale", "modal-degree"];
+pub const SETTING_KEYS: &[&str] = &["root", "scale", "shift"];
 
 /// Installs the REPL API into `api`, whose `__index` is the persistent globals
 /// table.
@@ -265,7 +265,7 @@ fn install_patterns<'scope, 'env>(
                 mlua::Error::RuntimeError(format!("slot {row}:{track} is outside pattern {id:02X}"))
             })?;
             let table = lua.create_table()?;
-            table.set("event", crate::events::call_to_lua(lua, slot.event)?)?;
+            table.set("event", crate::events::call_to_lua(lua, slot.value)?)?;
             table.set("offset", slot.offset)?;
             Ok(table)
         })?,
@@ -301,7 +301,7 @@ fn install_patterns<'scope, 'env>(
                 } else {
                     offset.unwrap_or(0)
                 };
-                slot.event = event;
+                slot.value = event;
                 app.repl_after_pattern_change();
                 Ok(())
             },
@@ -340,7 +340,7 @@ fn install_patterns<'scope, 'env>(
                 entry.set("row", row)?;
                 entry.set("track", track)?;
                 entry.set("offset", slot.offset)?;
-                entry.set("event", crate::events::call_to_lua(lua, slot.event)?)?;
+                entry.set("event", crate::events::call_to_lua(lua, slot.value)?)?;
                 events.set(index, entry)?;
             }
             Ok(events)
@@ -382,7 +382,7 @@ fn install_patterns<'scope, 'env>(
                         ))
                     })?;
                     slot.offset = if event.is_none() { 0 } else { offset };
-                    slot.event = event;
+                    slot.value = event;
                 }
                 *pattern = candidate;
             }
@@ -682,8 +682,8 @@ fn install_settings<'scope, 'env>(
                 "scale" => {
                     settings.scale = value_to_scale(value)?;
                 }
-                "modal-degree" | "modal_degree" => {
-                    settings.modal_degree = value_to_u8(value)?;
+                "shift" => {
+                    settings.shift = value_to_u8(value)?;
                 }
                 other => {
                     return Err(mlua::Error::RuntimeError(format!(
@@ -929,7 +929,7 @@ fn settings_value(
         "scale" => Ok(Value::String(
             lua.create_string(scale_name(settings.scale))?,
         )),
-        "modal-degree" | "modal_degree" => Ok(Value::Integer(settings.modal_degree as i64)),
+        "shift" => Ok(Value::Integer(settings.shift as i64)),
         other => Err(mlua::Error::RuntimeError(format!(
             "unknown setting {other}"
         ))),

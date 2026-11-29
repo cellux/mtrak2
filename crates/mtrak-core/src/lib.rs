@@ -10,6 +10,6 @@
 pub mod codec;
 pub mod composition;
 pub mod event;
-pub mod modules;
+pub mod macros;
 pub mod settings;
 pub mod timing;

@@ -299,7 +299,7 @@ mod tests {
             let pattern = composition.pattern_mut(PatternId(0)).unwrap();
             pattern.resize_rows(2).unwrap();
             // A module-`00` call emits the note through the MIDI bridge.
-            pattern.set_call(0, 0, Some(MacroCall::new(0x00, 0x90, 60, 100)));
+            pattern.set_value(0, 0, Some(MacroCall::new(0x00, 0x90, 60, 100)));
         }
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
