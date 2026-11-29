@@ -357,7 +357,9 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
     let lpb = pattern.lpb() as usize;
     let offsets = app.offsets_visible();
     let npc = app.nibbles_per_cell();
-    let cell_w = if offsets { 14 } else { 9 };
+    // Each rendered track cell has one trailing separator. Offset-visible
+    // cells also contain the `+` separator between event and offset nibbles.
+    let cell_w = npc + if offsets { 2 } else { 1 };
     // Row number, play marker, and the separating space.
     let label_w = 6usize;
     let visible_tracks = (((inner.width as usize).saturating_sub(label_w)) / cell_w)
@@ -387,8 +389,10 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Area) {
         Style::default().fg(Color::DarkGray),
     )];
     for track in track_off..(track_off + visible_tracks).min(tracks) {
+        let label = format!("{track:02X}");
+        let padding = " ".repeat(cell_w.saturating_sub(label.len()));
         header.push(Span::styled(
-            format!("{track:02X}     "),
+            format!("{label}{padding}"),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -888,6 +892,7 @@ fn viewport_scroll(current: usize, cursor: usize, total: usize, visible: usize) 
 mod tests {
     use super::*;
     use crate::test_support::{cwd_guard, cwd_lock};
+    use crate::Action;
     use mtrak_core::composition::{Composition, PatternId};
     use ratatui::backend::TestBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1142,6 +1147,33 @@ mod tests {
         );
         // The status line is still drawn below the menu.
         assert!(rows[23].starts_with(':'));
+    }
+
+    #[test]
+    fn track_headers_follow_rendered_track_widths() {
+        let mut app = app_with(4, 3);
+        app.set_mode(Mode::Edit);
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+
+        terminal
+            .draw(|frame| draw_pattern(frame, &app, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // The bordered pattern's inner area starts at x=1; its row label is
+        // six columns wide, and each event-only track occupies nine columns.
+        assert_eq!(buffer[(7, 1)].symbol(), "0");
+        assert_eq!(buffer[(16, 1)].symbol(), "0");
+        assert_eq!(buffer[(25, 1)].symbol(), "0");
+
+        app.apply(Action::ToggleOffsets);
+        terminal
+            .draw(|frame| draw_pattern(frame, &app, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // With offsets visible, each track occupies fourteen columns.
+        assert_eq!(buffer[(7, 1)].symbol(), "0");
+        assert_eq!(buffer[(21, 1)].symbol(), "0");
+        assert_eq!(buffer[(35, 1)].symbol(), "0");
     }
 
     #[test]
