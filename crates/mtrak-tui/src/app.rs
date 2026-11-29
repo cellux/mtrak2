@@ -1103,7 +1103,11 @@ impl App {
                 }
             }
             Action::ClearBlock => self.clear_block(),
-            Action::CancelSelection => self.cancel_selection(),
+            Action::CancelSelection => {
+                self.cancel_selection();
+                self.brush_width = BrushWidth::One;
+                self.brush_height = BrushHeight::One;
+            }
             Action::Cut => {
                 if editing {
                     self.cut();
@@ -4254,12 +4258,18 @@ mod tests {
     }
 
     #[test]
-    fn esc_cancels_a_selection_without_mutating() {
+    fn esc_cancels_a_selection_and_resets_the_brush_without_mutating() {
         let mut app = app_with(4, 2);
+        app.apply(Action::BrushWider);
+        app.apply(Action::BrushTaller);
+        assert_eq!(app.brush_width(), BrushWidth::Two);
+        assert_eq!(app.brush_height(), BrushHeight::Lpb);
         app.apply(Action::SelectDown);
         assert!(app.selection().is_some());
         app.apply(Action::CancelSelection);
         assert!(app.selection().is_none());
+        assert_eq!(app.brush_width(), BrushWidth::One);
+        assert_eq!(app.brush_height(), BrushHeight::One);
     }
 
     #[test]
