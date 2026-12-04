@@ -14,7 +14,8 @@ use mtrak_core::event::{
 };
 use mtrak_core::timing::{Bpm, Ticks};
 use mtrak_engine::macros::MacroFactory;
-use mtrak_engine::scheduler::{Engine, TimedEvent};
+use mtrak_engine::render::{RenderError, Renderer, Sink, DEFAULT_SAMPLE_RATE};
+use mtrak_engine::scheduler::{Engine, TimedEvent, TimedVoice};
 
 use crate::project_metadata::{
     assemble_chunks, decode_project, encode_chunks, encode_project, fallback_marker,
@@ -51,7 +52,28 @@ pub struct LoadedFile {
     pub was_project: bool,
 }
 
+/// The standard MIDI export sink: keeps external MIDI events and silently
+/// ignores internal audio voice commands (decision D12).
+#[derive(Default)]
+struct ExportSink {
+    events: Vec<TimedEvent>,
+}
+
+impl Sink for ExportSink {
+    fn event(&mut self, event: TimedEvent) -> Result<(), RenderError> {
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn voice(&mut self, _voice: TimedVoice) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
+
 /// Renders a composition into timestamped events using the scheduler.
+///
+/// This is the same pipeline playback uses; only the sink differs, so internal
+/// audio voice commands are omitted from standard MIDI export.
 pub fn render_events(
     composition: &Composition,
     factory: Option<Box<dyn MacroFactory>>,
@@ -63,8 +85,12 @@ pub fn render_events(
     if !engine.start(composition.selected_main()) {
         return Vec::new();
     }
-    engine.run();
-    engine.into_output()
+    let mut renderer = Renderer::new(engine, DEFAULT_SAMPLE_RATE);
+    renderer.render_all();
+    let mut sink = ExportSink::default();
+    // The export sink never fails.
+    let _ = renderer.drive(&mut sink);
+    sink.events
 }
 
 fn encodable(event: &Event) -> bool {
@@ -1123,5 +1149,71 @@ mod tests {
         let bytes = write_smf(480, &[audio]).unwrap();
         let error = load(&bytes).unwrap_err().to_string();
         assert!(error.contains("distinct long events"), "{error}");
+    }
+
+    /// A playback sink that records both streams.
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Vec<TimedEvent>,
+        voices: Vec<TimedVoice>,
+    }
+
+    impl Sink for RecordingSink {
+        fn event(&mut self, event: TimedEvent) -> Result<(), RenderError> {
+            self.events.push(event);
+            Ok(())
+        }
+        fn voice(&mut self, voice: TimedVoice) -> Result<(), RenderError> {
+            self.voices.push(voice);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn standard_export_omits_internal_voice_commands() {
+        let mut composition = Composition::new();
+        {
+            let pattern = composition.pattern_mut(PatternId(0)).unwrap();
+            pattern.resize_rows(2).unwrap();
+            // Built-in 0x03 starts an internal voice and emits no MIDI.
+            pattern.set_value(0, 0, Some(MacroCall::new(0x03, 60, 100, 0)));
+        }
+        // No external events are rendered...
+        assert!(render_events(&composition, None).is_empty());
+        // ...and the standard export writes no channel messages.
+        let bytes = export_standard(&composition, None).unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let has_channel = smf
+            .tracks
+            .iter()
+            .flatten()
+            .any(|event| matches!(event.kind, TrackEventKind::Midi { .. }));
+        assert!(!has_channel);
+    }
+
+    #[test]
+    fn playback_and_export_share_the_pipeline() {
+        let mut composition = Composition::new();
+        {
+            let pattern = composition.pattern_mut(PatternId(0)).unwrap();
+            pattern.resize_rows(4).unwrap();
+            pattern.set_value(0, 0, Some(note_call(60, 0)));
+            pattern.set_value(1, 0, Some(MacroCall::new(0x03, 64, 100, 0)));
+        }
+        let exported = render_events(&composition, None);
+
+        // The same pipeline with a recording sink (the playback side).
+        let mut engine = Engine::new(composition.clone());
+        assert!(engine.start(composition.selected_main()));
+        let mut renderer = Renderer::new(engine, DEFAULT_SAMPLE_RATE);
+        renderer.render_all();
+        let mut sink = RecordingSink::default();
+        renderer.drive(&mut sink).unwrap();
+
+        // External MIDI matches the export exactly...
+        assert_eq!(sink.events, exported);
+        assert_eq!(sink.events.len(), 1);
+        // ...while the internal voice plays back and is dropped by export.
+        assert_eq!(sink.voices.len(), 1);
     }
 }

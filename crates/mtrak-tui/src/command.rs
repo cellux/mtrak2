@@ -4,6 +4,7 @@
 //! produce an error and never mutate project state (see `PLAN.md` §2.10). The
 //! retained command names and aliases keep the Go prototype's semantics.
 
+use mtrak_core::audio::{config::parse_value, AudioResource};
 use mtrak_core::composition::PatternId;
 use mtrak_core::settings::parse_note;
 
@@ -46,6 +47,13 @@ pub enum Command {
     Write(Option<String>),
     /// `:export [filename]`.
     Export(Option<String>),
+    /// `:audio-lookahead` / `:audio-buffers` / `:audio-queue`.
+    Audio {
+        /// Which bounded audio resource.
+        resource: AudioResource,
+        /// `None` reports the value; `Some` sets it.
+        value: Option<u64>,
+    },
     /// `:bpm INTEGER`.
     Bpm(u32),
     /// `:tpb INTEGER`.
@@ -70,10 +78,6 @@ pub enum Command {
     PatternDelete(PatternId),
     /// `:pattern main ID`.
     PatternMain(PatternId),
-    /// `:port list`.
-    PortList,
-    /// `:port select ID`.
-    PortSelect(usize),
     /// `:step N` — set the session-local recording step.
     Step(u32),
     /// `:transpose [N]` — inspect or set the session keyboard transpose.
@@ -140,10 +144,31 @@ pub fn parse(input: &str) -> Result<Command, String> {
         parse_int(raw).ok_or_else(|| format!("invalid value for {which}: {raw}"))
     };
 
+    let audio_arg = |rest: &[&str], resource: AudioResource| -> Result<Option<u64>, String> {
+        match rest.first() {
+            None => Ok(None),
+            Some(raw) => parse_value(resource, raw)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }
+    };
+
     let command = match name.as_str() {
         "read" | "r" => Command::Read(join_path(&rest)),
         "write" | "w" => Command::Write(join_path(&rest)),
         "export" => Command::Export(join_path(&rest)),
+        "audio-lookahead" => Command::Audio {
+            resource: AudioResource::Lookahead,
+            value: audio_arg(&rest, AudioResource::Lookahead)?,
+        },
+        "audio-buffers" => Command::Audio {
+            resource: AudioResource::Buffers,
+            value: audio_arg(&rest, AudioResource::Buffers)?,
+        },
+        "audio-queue" => Command::Audio {
+            resource: AudioResource::Queue,
+            value: audio_arg(&rest, AudioResource::Queue)?,
+        },
         "bpm" => Command::Bpm(int_arg(&rest, "bpm")?),
         "tpb" => Command::Tpb(int_arg(&rest, "tpb")?),
         "lpb" => Command::Lpb(int_arg(&rest, "lpb")?),
@@ -157,7 +182,6 @@ pub fn parse(input: &str) -> Result<Command, String> {
         "rows" => Command::Rows(int_arg(&rest, "rows")?),
         "tracks" => Command::Tracks(int_arg(&rest, "tracks")?),
         "pattern" | "pat" => parse_pattern(&rest)?,
-        "port" | "midi" => parse_port(&rest)?,
         "step" => Command::Step(int_arg(&rest, "step")?),
         "transpose" | "trans" | "tr" => match rest.first() {
             None => Command::Transpose(None),
@@ -282,26 +306,6 @@ fn parse_pattern(rest: &[&str]) -> Result<Command, String> {
     }
 }
 
-fn parse_port(rest: &[&str]) -> Result<Command, String> {
-    match rest.first() {
-        None => Ok(Command::PortList),
-        Some(first) => {
-            let sub = first.to_ascii_lowercase();
-            match sub.as_str() {
-                "list" => Ok(Command::PortList),
-                "select" | "use" => {
-                    let raw = rest
-                        .get(1)
-                        .ok_or_else(|| "port select needs an index".to_string())?;
-                    let id = parse_int(raw).ok_or_else(|| format!("invalid port index: {raw}"))?;
-                    Ok(Command::PortSelect(id as usize))
-                }
-                other => Err(format!("unknown port subcommand: {other}")),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +356,34 @@ mod tests {
         );
         assert_eq!(parse(":seed random"), Ok(Command::Seed(SeedArg::Random)));
         assert!(parse(":seed nonsense").is_err());
+    }
+
+    #[test]
+    fn audio_commands_report_and_set_limits() {
+        assert_eq!(
+            parse(":audio-lookahead"),
+            Ok(Command::Audio {
+                resource: AudioResource::Lookahead,
+                value: None,
+            })
+        );
+        assert_eq!(
+            parse(":audio-buffers 512"),
+            Ok(Command::Audio {
+                resource: AudioResource::Buffers,
+                value: Some(512),
+            })
+        );
+        assert_eq!(
+            parse(":audio-queue 8192"),
+            Ok(Command::Audio {
+                resource: AudioResource::Queue,
+                value: Some(8192),
+            })
+        );
+        // Zero buffers/queue and out-of-range values are rejected at parse time.
+        assert!(parse(":audio-queue 0").is_err());
+        assert!(parse(":audio-lookahead 99999").is_err());
     }
 
     #[test]
@@ -414,8 +446,6 @@ mod tests {
             parse(":pattern main 2"),
             Ok(Command::PatternMain(PatternId(2)))
         );
-        assert_eq!(parse(":port"), Ok(Command::PortList));
-        assert_eq!(parse(":port select 1"), Ok(Command::PortSelect(1)));
     }
 
     #[test]

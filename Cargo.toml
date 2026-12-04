@@ -2,9 +2,10 @@
 resolver = "2"
 members = [
     "crates/mtrak-core",
+    "crates/mtrak-dsp",
     "crates/mtrak-engine",
     "crates/mtrak-midi-io",
-    "crates/mtrak-midi",
+    "crates/mtrak-output",
     "crates/mtrak-tui",
     "crates/mtrak-repl",
     "crates/mtrak",
@@ -21,14 +22,17 @@ repository = "https://example.invalid/mtrak"
 
 [workspace.dependencies]
 mtrak-core = { path = "crates/mtrak-core" }
+mtrak-dsp = { path = "crates/mtrak-dsp" }
 mtrak-engine = { path = "crates/mtrak-engine" }
 mtrak-midi-io = { path = "crates/mtrak-midi-io" }
-mtrak-midi = { path = "crates/mtrak-midi" }
+mtrak-output = { path = "crates/mtrak-output" }
 mtrak-tui = { path = "crates/mtrak-tui" }
 mtrak-repl = { path = "crates/mtrak-repl" }
 
 thiserror = "2"
 ratatui = "0.28"
+rtrb = "0.4"
+arc-swap = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

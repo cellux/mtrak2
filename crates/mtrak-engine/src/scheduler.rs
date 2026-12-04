@@ -11,6 +11,7 @@ use mtrak_core::event::{Event, MacroCall, MetaEvent};
 use mtrak_core::macros as core_macros;
 use mtrak_core::settings::{Scale, Settings};
 use mtrak_core::timing::{row_ticks, TempoMap, Ticks};
+use mtrak_dsp::VoiceCommand;
 
 use crate::runtime::{MacroLimits, MacroRuntime};
 
@@ -23,6 +24,23 @@ pub struct TimedEvent {
     pub tick: Ticks,
     /// The event itself.
     pub event: Event,
+    /// The emission order, shared with [`TimedVoice`] so the two streams can be
+    /// merged back into one deterministic command order (decision D7).
+    pub(crate) seq: u64,
+}
+
+/// A timestamped internal voice command emitted by the engine.
+///
+/// Voice commands are separate from [`TimedEvent`]: they are audio-only and are
+/// ignored by the standard MIDI export sink (decision D12).
+#[derive(Clone, PartialEq, Debug)]
+pub struct TimedVoice {
+    /// The global tick at which the voice starts.
+    pub tick: Ticks,
+    /// The voice command.
+    pub command: VoiceCommand,
+    /// The emission order, shared with [`TimedEvent`].
+    pub(crate) seq: u64,
 }
 
 /// Default safety bound on the number of ticks a run may advance.
@@ -82,6 +100,8 @@ pub struct Engine {
     factory: Option<Box<dyn MacroFactory>>,
     builtins: Option<MacroRuntime>,
     output: Vec<TimedEvent>,
+    voices: Vec<TimedVoice>,
+    next_seq: u64,
     diagnostics: Vec<String>,
 }
 
@@ -101,6 +121,8 @@ impl Engine {
             factory: None,
             builtins: None,
             output: Vec::new(),
+            voices: Vec::new(),
+            next_seq: 1,
             diagnostics: Vec::new(),
         }
     }
@@ -133,6 +155,26 @@ impl Engine {
     /// Consumes the engine, returning the emitted events.
     pub fn into_output(self) -> Vec<TimedEvent> {
         self.output
+    }
+
+    /// Whether no pattern instances or coroutines remain.
+    pub fn is_idle(&self) -> bool {
+        self.instances.is_empty() && self.macros.is_empty()
+    }
+
+    /// Drains the events emitted so far, leaving the output empty.
+    pub fn take_output(&mut self) -> Vec<TimedEvent> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// The internal voice commands emitted so far.
+    pub fn voices(&self) -> &[TimedVoice] {
+        &self.voices
+    }
+
+    /// Drains the voice commands emitted so far.
+    pub fn take_voices(&mut self) -> Vec<TimedVoice> {
+        std::mem::take(&mut self.voices)
     }
 
     /// Whether the run hit the safety bound.
@@ -378,6 +420,7 @@ impl Engine {
                 self.composition.tpb(),
                 self.composition.seed(),
                 settings,
+                self.tempo.tempo_at(self.tick),
             );
             let wait = self.macros[idx].macro_.resume(&mut ctx);
             let actions = ctx.into_actions();
@@ -404,6 +447,12 @@ impl Engine {
     fn apply_action(&mut self, instance: u64, track: usize, caller: u64, action: MacroAction) {
         match action {
             MacroAction::Emit(event) => self.emit(event),
+            MacroAction::Voice(command) => {
+                let tick = self.tick;
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                self.voices.push(TimedVoice { tick, command, seq });
+            }
             MacroAction::Trigger(pattern) => {
                 if self.composition.pattern(pattern).is_some() {
                     self.trigger(instance, track, pattern);
@@ -433,7 +482,9 @@ impl Engine {
             self.tempo.insert(self.tick, *micros);
         }
         let tick = self.tick;
-        self.output.push(TimedEvent { tick, event });
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.output.push(TimedEvent { tick, event, seq });
     }
 
     fn settings_for_instance(&self, _id: u64) -> Settings {
@@ -866,14 +917,14 @@ mod tests {
         let mut composition = comp_with(2, 1, 4);
         {
             let p = composition.pattern_mut(PatternId(0)).unwrap();
-            p.set_value(0, 0, Some(MacroCall::new(0x03, 0, 0, 0))); // undefined built-in
+            p.set_value(0, 0, Some(MacroCall::new(0x04, 0, 0, 0))); // undefined built-in
             p.set_value(1, 0, Some(MacroCall::new(0x80, 0, 0, 0))); // reserved range
         }
         let mut engine = Engine::new(composition);
         engine.start(PatternId(0));
         engine.run();
         assert_eq!(engine.diagnostics().len(), 2);
-        assert!(engine.diagnostics()[0].contains("03"));
+        assert!(engine.diagnostics()[0].contains("04"));
         assert!(engine.diagnostics()[1].contains("80"));
     }
 

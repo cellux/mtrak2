@@ -1,0 +1,17 @@
+[package]
+name = "mtrak-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hardware-independent DSP graph compiler and audio runtime core for mtrak."
+
+[dependencies]
+mtrak-core.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
+arc-swap.workspace = true
+
+[lints]
+workspace = true

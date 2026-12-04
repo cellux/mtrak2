@@ -13,14 +13,15 @@ name = "mtrak"
 path = "src/main.rs"
 
 [features]
-default = ["midir"]
-midir = ["mtrak-midi/midir-backend"]
+default = ["pipewire"]
+pipewire = ["mtrak-output/pipewire"]
 
 [dependencies]
 mtrak-core.workspace = true
+mtrak-dsp.workspace = true
 mtrak-engine.workspace = true
 mtrak-midi-io.workspace = true
-mtrak-midi.workspace = true
+mtrak-output.workspace = true
 mtrak-tui.workspace = true
 mtrak-repl.workspace = true
 

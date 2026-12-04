@@ -13,6 +13,8 @@ pub const SETUP: u8 = 0x00;
 pub const BUILTIN_TRIGGER: u8 = 0x01;
 /// The built-in Q8.8 tempo shorthand macro.
 pub const BUILTIN_TEMPO: u8 = 0x02;
+/// The built-in polyphonic sine synthesizer macro.
+pub const BUILTIN_SINE: u8 = 0x03;
 /// The lowest built-in module ID.
 pub const BUILTIN_MIN: u8 = 0x01;
 /// The highest built-in module ID.
@@ -34,7 +36,7 @@ pub fn is_user(id: u8) -> bool {
 
 /// Whether `id` names a built-in that v1 defines.
 pub fn is_defined_builtin(id: u8) -> bool {
-    id == BUILTIN_TRIGGER || id == BUILTIN_TEMPO
+    id == BUILTIN_TRIGGER || id == BUILTIN_TEMPO || id == BUILTIN_SINE
 }
 
 /// The module `00` template. It defines neither `run` nor `display`, so the
@@ -54,6 +56,7 @@ pub const USER_MODULE_TEMPLATE: &str =
 pub const BUILTIN_MODULES: &[(u8, &str)] = &[
     (0x01, include_str!("builtins/01.fnl")),
     (0x02, include_str!("builtins/02.fnl")),
+    (0x03, include_str!("builtins/03.fnl")),
 ];
 
 /// Looks up an embedded built-in module source.

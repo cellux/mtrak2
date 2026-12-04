@@ -9,9 +9,10 @@ description = "Terminal user interface and command layer for mtrak."
 
 [dependencies]
 mtrak-core.workspace = true
+mtrak-dsp.workspace = true
 mtrak-engine.workspace = true
-mtrak-midi.workspace = true
 mtrak-midi-io.workspace = true
+mtrak-output.workspace = true
 thiserror.workspace = true
 ratatui.workspace = true
 

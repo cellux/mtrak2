@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod codec;
 pub mod composition;
 pub mod event;

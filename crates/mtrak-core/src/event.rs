@@ -724,7 +724,8 @@ mod tests {
         assert!(macros::is_builtin(0x01));
         assert!(macros::is_defined_builtin(0x01));
         assert!(macros::is_defined_builtin(0x02));
-        assert!(!macros::is_defined_builtin(0x03));
+        assert!(macros::is_defined_builtin(0x03));
+        assert!(!macros::is_defined_builtin(0x04));
         assert!(macros::is_user(0x40));
         assert!(macros::is_user(0x7F));
         assert!(macros::is_user(0x80));

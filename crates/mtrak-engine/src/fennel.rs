@@ -53,6 +53,18 @@ const API_GLOBALS: &[&str] = &[
     "wait",
     "require",
     "random-generator",
+    // The Fennel DSP graph vocabulary.
+    "input",
+    "seconds",
+    "beats",
+    "ticks",
+    "sine",
+    "adsr",
+    "mul",
+    "graph",
+    "poly",
+    "voice",
+    "midi->hz",
 ];
 
 /// The extra API name available only to the setup module (`00`).
@@ -215,6 +227,15 @@ impl FennelCompiler {
             &source_name(module_id),
             allowed_globals(allow_register).into_iter(),
         )
+    }
+
+    /// Compiles an engine-owned Fennel library (the DSP vocabulary) into Lua.
+    pub fn compile_library(
+        &self,
+        source: &str,
+        allowed_globals: &[&str],
+    ) -> Result<String, CompileError> {
+        self.compile_with(source, "dsp-library.fnl", allowed_globals.iter().copied())
     }
 
     /// Compiles a REPL form into correlated Lua source.

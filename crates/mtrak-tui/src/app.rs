@@ -7,15 +7,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mtrak_core::audio::AudioFrame;
 use mtrak_core::composition::{Composition, Pattern, PatternId, Slot};
 use mtrak_core::event::{ChannelKind, ChannelMessage, Event, MacroCall};
 use mtrak_core::macros::{builtin_source, is_builtin, MODULE_TEMPLATE, USER_MODULE_TEMPLATE};
 use mtrak_core::settings::Settings;
 use mtrak_core::timing::{row_ticks, Bpm};
 use mtrak_engine::macros::MacroFactory;
+use mtrak_engine::playback::Playback;
+use mtrak_engine::render::{
+    effective_lookahead, Clock, FrameSink, RenderError, Renderer, DEFAULT_SAMPLE_RATE,
+};
 use mtrak_engine::runtime::{DisplayCtx, DisplayResult};
-use mtrak_engine::scheduler::TimedEvent;
-use mtrak_midi::{MidiBackend, MidiError, OutputManager, PortInfo};
+use mtrak_engine::scheduler::{Engine, TimedEvent, TimedVoice};
+use mtrak_output::{AudioControl, Command as AudioCommand, OutputNode, TimedCommand};
 
 use crate::browser::Browser;
 use crate::chooser::{Chooser, ChooserKind};
@@ -319,6 +324,85 @@ pub trait MacroHost {
     fn display(&self, _call: MacroCall, _ctx: DisplayCtx) -> DisplayResult {
         DisplayResult::NoDisplay
     }
+    /// Builds a publishable runtime version for the current graphs.
+    ///
+    /// The version is stamped into graph handles, so commands generated after
+    /// this carry it while existing coroutines keep their earlier handles.
+    fn runtime(&self, _version: u32) -> Option<mtrak_dsp::Runtime> {
+        None
+    }
+}
+
+/// A control-side sink for outbound MIDI (audition and panic events).
+///
+/// The production path does not use one: MIDI is queued to the audio engine and
+/// written by the native PipeWire MIDI stream. It exists so tests and alternate
+/// front ends can observe outbound MIDI without a running audio backend.
+pub trait MidiSink {
+    /// Emits one event.
+    fn send_event(&mut self, event: &Event);
+}
+
+/// A render clock that reports one fixed audio frame for the current call.
+///
+/// `Playback::advance` reads the clock once, so the playback thread can compute
+/// the frame up front and hand over an immutable clock.
+struct FixedClock {
+    frame: AudioFrame,
+    quantum: usize,
+}
+
+impl Clock for FixedClock {
+    fn now_frames(&self) -> AudioFrame {
+        self.frame
+    }
+
+    fn quantum(&self) -> usize {
+        self.quantum
+    }
+}
+
+/// The playback sink: internal voices go to the audio queue, external MIDI to
+/// the MIDI output manager. Frames below the start position are dropped.
+struct PlaybackSink<'a> {
+    audio: Option<&'a mut AudioControl>,
+    midi: Option<&'a mut Box<dyn MidiSink>>,
+    origin: AudioFrame,
+    min_frame: AudioFrame,
+}
+
+impl PlaybackSink<'_> {
+    fn absolute(&self, relative: AudioFrame) -> AudioFrame {
+        AudioFrame(self.origin.value().saturating_add(relative.value()))
+    }
+}
+
+impl FrameSink for PlaybackSink<'_> {
+    fn event(&mut self, at: AudioFrame, event: TimedEvent) -> Result<(), RenderError> {
+        let at = self.absolute(at);
+        if at.value() < self.min_frame.value() {
+            return Ok(());
+        }
+        if let Some(midi) = self.midi.as_mut() {
+            midi.send_event(&event.event);
+        } else if let Some(audio) = self.audio.as_deref_mut() {
+            audio.push_midi(&event.event, at);
+        }
+        Ok(())
+    }
+
+    fn voice(&mut self, at: AudioFrame, voice: TimedVoice) -> Result<(), RenderError> {
+        let at = self.absolute(at);
+        if at.value() < self.min_frame.value() {
+            return Ok(());
+        }
+        if let Some(audio) = self.audio.as_deref_mut() {
+            audio
+                .push(TimedCommand::new(at, AudioCommand::Voice(voice.command)))
+                .map_err(RenderError::Resource)?;
+        }
+        Ok(())
+    }
 }
 
 /// The whole application state.
@@ -367,10 +451,16 @@ pub struct App {
     browser: Option<Browser>,
 
     // External services.
-    midi: Option<OutputManager<Box<dyn MidiBackend>>>,
+    midi: Option<Box<dyn MidiSink>>,
     macro_host: Option<Box<dyn MacroHost>>,
     project_commands: Vec<ProjectCommand>,
     macros_dirty: bool,
+    /// The bounded real-time audio limits (`--audio-*` / `:audio-*`).
+    audio_config: mtrak_core::audio::AudioConfig,
+    /// The control-side handle to the running audio output, once connected.
+    audio: Option<AudioControl>,
+    /// The next runtime version to publish.
+    dsp_version: u32,
 
     // Session.
     path: Option<PathBuf>,
@@ -380,8 +470,14 @@ pub struct App {
 
     // Playback.
     playing: bool,
-    play_events: Vec<TimedEvent>,
-    play_next: usize,
+    /// The incremental render-ahead pipeline, armed while playing.
+    playback: Option<Playback>,
+    /// Maps the renderer's composition-relative frames to absolute audio frames.
+    play_origin: AudioFrame,
+    /// Items mapped before this absolute frame are dropped (playback start row).
+    play_min_frame: AudioFrame,
+    /// The playback wall/audio clock in absolute frames, driving the horizon.
+    play_frame: u64,
     play_tick: u64,
     play_micros: f64,
     play_start_row: usize,
@@ -436,13 +532,18 @@ impl App {
             macro_host: None,
             project_commands: Vec::new(),
             macros_dirty: true,
+            audio_config: mtrak_core::audio::AudioConfig::default(),
+            audio: None,
+            dsp_version: 0,
             path: None,
             quit: false,
             dirty: false,
             project_revision: 0,
             playing: false,
-            play_events: Vec::new(),
-            play_next: 0,
+            playback: None,
+            play_origin: AudioFrame(0),
+            play_min_frame: AudioFrame(0),
+            play_frame: 0,
             play_tick: 0,
             play_micros: 0.0,
             play_start_row: 0,
@@ -455,6 +556,16 @@ impl App {
     /// The current project.
     pub fn project(&self) -> &mtrak_midi_io::Project {
         &self.project
+    }
+
+    /// The configured bounded audio limits.
+    pub fn audio_config(&self) -> &mtrak_core::audio::AudioConfig {
+        &self.audio_config
+    }
+
+    /// Replaces the bounded audio limits (from the command line).
+    pub fn set_audio_config(&mut self, config: mtrak_core::audio::AudioConfig) {
+        self.audio_config = config;
     }
 
     /// A revision counter bumped whenever the loaded project is replaced.
@@ -552,9 +663,24 @@ impl App {
         self.project_commands = commands;
     }
 
-    /// Installs the MIDI output manager.
-    pub fn set_midi(&mut self, midi: OutputManager<Box<dyn MidiBackend>>) {
+    /// Installs a control-side MIDI sink.
+    pub fn set_midi(&mut self, midi: Box<dyn MidiSink>) {
         self.midi = Some(midi);
+    }
+
+    /// Installs the control-side audio output handle.
+    pub fn set_audio(&mut self, audio: AudioControl) {
+        self.audio = Some(audio);
+    }
+
+    /// Publishes `runtime` as the next audio runtime version.
+    pub fn publish_runtime(&mut self, runtime: mtrak_dsp::Runtime) -> Result<(), String> {
+        let Some(audio) = self.audio.as_mut() else {
+            return Ok(());
+        };
+        audio.publish(runtime).map_err(|error| error.to_string())?;
+        self.dsp_version = self.dsp_version.saturating_add(1);
+        Ok(())
     }
 
     /// Installs the macro source used for rendering.
@@ -1986,12 +2112,9 @@ impl App {
         if !self.playing {
             return;
         }
-        let events = self.render();
-        self.play_next = events
-            .iter()
-            .position(|event| event.tick > self.play_tick)
-            .unwrap_or(events.len());
-        self.play_events = events;
+        // Discard the un-emitted tail and re-arm the renderer from the current
+        // row; anything mapped before the playback clock is dropped.
+        self.arm_playback(self.playhead);
     }
 
     /// The channel and velocity a new note inherits.
@@ -2048,16 +2171,15 @@ impl App {
     }
 
     fn send(&mut self, event: &Event) {
-        if let Some(midi) = self.midi.as_mut() {
-            let _ = midi.send_event(event);
+        if let Some(midi) = self.midi.as_deref_mut() {
+            midi.send_event(event);
+        } else if let Some(audio) = self.audio.as_mut() {
+            audio.send_midi(event);
         }
     }
 
     /// Sends an All Notes Off control change on every MIDI channel.
     pub fn all_notes_off(&mut self) {
-        let Some(midi) = self.midi.as_mut() else {
-            return;
-        };
         for channel in 0..16u8 {
             let event = Event::Channel(ChannelMessage::with_data(
                 ChannelKind::ControlChange,
@@ -2065,7 +2187,7 @@ impl App {
                 123,
                 Some(0),
             ));
-            let _ = midi.send_event(&event);
+            self.send(&event);
         }
     }
 
@@ -2219,13 +2341,9 @@ impl App {
         let tpb = self.project.composition.tpb();
         let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
         self.play_end_tick = self.pattern().row_count() as u64 * row_len;
-        let events = self.render();
-        self.play_next = events
-            .iter()
-            .position(|event| event.tick > self.play_tick)
-            .unwrap_or(events.len());
-        self.play_events = events;
+        self.play_frame = self.audio_frames_now();
         self.playing = true;
+        self.arm_playback(self.playhead);
         if self.mode.follows_playback() {
             let (rows, _) = self.pattern_geometry();
             self.row = self.playhead.min(rows.saturating_sub(1));
@@ -2249,6 +2367,56 @@ impl App {
             Command::Read(path) => return self.load(path),
             Command::Write(path) => return self.save(path),
             Command::Export(path) => return self.export(path),
+            Command::Audio { resource, value } => {
+                match value {
+                    Some(value) => match self.audio_config.set(resource, value) {
+                        Ok(()) => {
+                            // The lookahead is read every render window and the
+                            // buffer budget is applied to the live runtime, so
+                            // both take effect immediately. The command-queue
+                            // capacity is fixed when the channels are built and
+                            // only applies on the next launch, so changing it
+                            // stops playback.
+                            use mtrak_core::audio::AudioResource;
+                            let mut error = None;
+                            if resource == AudioResource::Buffers {
+                                let budget = usize::try_from(value).unwrap_or(usize::MAX);
+                                if let Some(audio) = self.audio.as_mut() {
+                                    error = audio.set_buffer_budget(budget).err();
+                                }
+                            }
+                            match error {
+                                Some(error) => self.set_message(error.to_string(), true),
+                                None => {
+                                    let deferred = resource == AudioResource::Queue;
+                                    if deferred {
+                                        self.stop_playback_and_release();
+                                    }
+                                    let suffix = if deferred {
+                                        " (applies on restart)"
+                                    } else {
+                                        ""
+                                    };
+                                    self.set_message(
+                                        format!("{} = {}{suffix}", resource.command(), value),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => self.set_message(error.to_string(), true),
+                    },
+                    None => self.set_message(
+                        format!(
+                            "{} = {}",
+                            resource.command(),
+                            self.audio_config.get(resource)
+                        ),
+                        false,
+                    ),
+                }
+                return Ok(());
+            }
             Command::Step(value) => {
                 self.record_step = u8::try_from(value)
                     .map_err(|_| format!("recording step is too large: {value}"))?;
@@ -2348,29 +2516,6 @@ impl App {
                     .composition
                     .select_main(id)
                     .map_err(|e| e.to_string())?;
-            }
-            Command::PortList => {
-                let ports: Vec<PortInfo> = match self.midi.as_ref() {
-                    Some(midi) => midi.list_outputs().map_err(|e: MidiError| e.to_string())?,
-                    None => Vec::new(),
-                };
-                let text = if ports.is_empty() {
-                    "no MIDI ports".to_string()
-                } else {
-                    ports
-                        .iter()
-                        .map(|p| format!("{}: {}", p.id, p.name))
-                        .collect::<Vec<_>>()
-                        .join("  ")
-                };
-                self.set_message(text, false);
-            }
-            Command::PortSelect(id) => {
-                let midi = self
-                    .midi
-                    .as_mut()
-                    .ok_or_else(|| "no MIDI backend".to_string())?;
-                midi.select(id).map_err(|e| e.to_string())?;
             }
             Command::Seed(arg) => match arg {
                 SeedArg::Show => {
@@ -2902,20 +3047,21 @@ impl App {
     /// Validates and reloads the project macro runtime.
     pub fn reload_macros(&mut self) {
         self.sync_module_text();
-        match self.macro_host.as_mut() {
-            Some(source) => match source.reload(&self.project.modules) {
-                Ok(commands) => {
-                    self.project_commands = commands;
-                    self.macros_dirty = false;
-                    self.set_message("macro runtime reloaded".to_string(), false);
-                }
-                Err(error) => {
-                    self.set_message(format!("macro error: {error}"), true);
-                }
-            },
+        let result = match self.macro_host.as_mut() {
+            Some(source) => source.reload(&self.project.modules),
             None => {
                 self.set_message("no macro runtime is available".to_string(), true);
+                return;
             }
+        };
+        match result {
+            Ok(commands) => {
+                self.project_commands = commands;
+                self.macros_dirty = false;
+                self.adopt_reloaded_runtime();
+                self.set_message("macro runtime reloaded".to_string(), false);
+            }
+            Err(error) => self.set_message(format!("macro error: {error}"), true),
         }
     }
 
@@ -2924,17 +3070,44 @@ impl App {
             return Ok(());
         }
         self.sync_module_text();
-        match self.macro_host.as_mut() {
-            Some(source) => {
-                let commands = source.reload(&self.project.modules)?;
-                self.project_commands = commands;
-                self.macros_dirty = false;
-                Ok(())
+        let Some(source) = self.macro_host.as_mut() else {
+            self.macros_dirty = false;
+            return Ok(());
+        };
+        let commands = source.reload(&self.project.modules)?;
+        self.project_commands = commands;
+        self.macros_dirty = false;
+        self.adopt_reloaded_runtime();
+        Ok(())
+    }
+
+    /// Publishes the host's current graphs as the next runtime version and
+    /// points any live renderer at the host's fresh macro factory.
+    ///
+    /// A reload failure leaves the active runtime and playback untouched (the
+    /// host only replaces its runtime after a successful rebuild).
+    fn adopt_reloaded_runtime(&mut self) {
+        let Some((runtime, factory)) = self.macro_host.as_ref().map(|host| {
+            (
+                host.runtime(self.dsp_version.saturating_add(1)),
+                host.factory(),
+            )
+        }) else {
+            return;
+        };
+        if let Some(playback) = self.playback.as_mut() {
+            if let Some(factory) = factory {
+                playback
+                    .renderer_mut()
+                    .engine_mut()
+                    .set_macro_factory(factory);
             }
-            None => {
-                self.macros_dirty = false;
-                Ok(())
-            }
+        }
+        let Some(runtime) = runtime else {
+            return;
+        };
+        if let Err(error) = self.publish_runtime(runtime) {
+            self.set_message(format!("audio reload failed: {error}"), true);
         }
     }
 
@@ -3176,12 +3349,6 @@ impl App {
 
     // --- Playback -------------------------------------------------------------
 
-    /// Renders the current main pattern to timestamped events.
-    pub fn render(&self) -> Vec<TimedEvent> {
-        let factory = self.macro_host.as_ref().and_then(|s| s.factory());
-        mtrak_midi_io::smf::render_events(&self.project.composition, factory)
-    }
-
     /// Starts or stops playback.
     pub fn toggle_playback(&mut self) {
         if self.playing {
@@ -3202,23 +3369,138 @@ impl App {
         if self.ensure_macros().is_err() {
             return;
         }
-        let events = self.render();
+        // A fresh start should not keep a stale error from a previous stop.
+        self.message = None;
         let tpb = self.project.composition.tpb();
         let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
         let base = start_row as u64 * row_len;
         self.play_end_tick = self.pattern().row_count() as u64 * row_len;
         self.play_tick = base;
-        self.playhead = start_row;
-        self.play_next = events
-            .iter()
-            .position(|e| e.tick >= base)
-            .unwrap_or(events.len());
-        self.play_events = events;
         self.play_micros = 0.0;
+        self.playhead = start_row;
+        self.play_frame = self.audio_frames_now();
         self.playing = true;
+        self.arm_playback(start_row);
         if self.mode.follows_playback() {
             self.row = start_row.min(self.pattern().row_count().saturating_sub(1));
         }
+    }
+
+    /// Builds (or rebuilds) the incremental render-ahead pipeline at `start_row`.
+    ///
+    /// The renderer produces composition-relative frames; `play_origin` maps
+    /// them onto the playback clock so series-rendered frames become absolute
+    /// audio frames, and `play_min_frame` drops anything mapped before the
+    /// start position (so a mid-pattern start never replays earlier rows).
+    fn arm_playback(&mut self, start_row: usize) {
+        let factory = self.macro_host.as_ref().and_then(|host| host.factory());
+        let sample_rate = self
+            .audio
+            .as_ref()
+            .map_or(DEFAULT_SAMPLE_RATE, |audio| audio.clock().sample_rate());
+        let mut engine = Engine::new(self.project.composition.clone());
+        if let Some(factory) = factory {
+            engine.set_macro_factory(factory);
+        }
+        if !engine.start(self.project.composition.selected_main()) {
+            self.playback = None;
+            return;
+        }
+        let mut renderer = Renderer::new(engine, sample_rate);
+        let tpb = self.project.composition.tpb();
+        let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
+        let base_rel = renderer.frame_at(start_row as u64 * row_len).value();
+        // Without a live audio clock, keep the playback clock on the same
+        // timeline as the renderer so the first window is not an underrun.
+        if self.audio.is_none() && self.play_frame < base_rel {
+            self.play_frame = base_rel;
+        }
+        let origin = if self.audio.is_some() {
+            self.play_frame.saturating_sub(base_rel)
+        } else {
+            0
+        };
+        let now_rel = self.play_frame.saturating_sub(origin);
+        self.play_origin = AudioFrame(origin);
+        self.play_min_frame = AudioFrame(origin.saturating_add(base_rel).max(self.play_frame));
+        renderer.seek(AudioFrame(now_rel));
+        self.playback = Some(Playback::new(renderer));
+        // Fill the first window immediately so the next clock step is not an
+        // underrun and the first events leave on time.
+        self.advance_playback();
+    }
+
+    /// Extends the rendered horizon and feeds the audio queue and MIDI output.
+    fn advance_playback(&mut self) {
+        let sample_rate = self
+            .audio
+            .as_ref()
+            .map_or(DEFAULT_SAMPLE_RATE, |audio| audio.clock().sample_rate());
+        let quantum = self
+            .audio
+            .as_ref()
+            .map_or(1024, |audio| audio.clock().quantum());
+        let lookahead = effective_lookahead(self.audio_config.lookahead_ms, sample_rate, quantum);
+        let now_rel = AudioFrame(self.play_frame.saturating_sub(self.play_origin.value()));
+        let clock = FixedClock {
+            frame: now_rel,
+            quantum,
+        };
+        let origin = self.play_origin;
+        let min_frame = self.play_min_frame;
+        let has_audio = self.audio.is_some();
+        let Some(playback) = self.playback.as_mut() else {
+            return;
+        };
+        let result = {
+            let mut sink = PlaybackSink {
+                audio: self.audio.as_mut(),
+                midi: self.midi.as_mut(),
+                origin,
+                min_frame,
+            };
+            if has_audio {
+                playback.advance(&clock, lookahead, &mut sink)
+            } else {
+                playback.advance_virtual(now_rel, lookahead, &mut sink)
+            }
+        };
+        if let Err(error) = result {
+            self.set_message(format!("playback stopped: {error}"), true);
+            self.stop_playback();
+            return;
+        }
+        if let Some(fault) = self.audio.as_ref().and_then(|audio| audio.take_fault()) {
+            self.set_message(format!("playback stopped: {}", fault.message()), true);
+            self.stop_playback();
+            return;
+        }
+        // A runtime misuse (for example a `graph` built from `run`) surfaces as
+        // a scheduler diagnostic; it is a fail-stop, not a warning.
+        let diagnostic = self
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.renderer().engine().diagnostics().last().cloned());
+        if let Some(message) = diagnostic {
+            self.set_message(format!("playback stopped: {message}"), true);
+            self.stop_playback();
+        }
+    }
+
+    /// The current audio frame, or zero without a running audio clock.
+    fn audio_frames_now(&self) -> u64 {
+        self.audio
+            .as_ref()
+            .map_or(0, |audio| audio.clock().now_frames().value())
+    }
+
+    /// Converts a wall-clock delta to frames at the output sample rate.
+    fn frames_for(&self, micros: u64) -> u64 {
+        let sample_rate = self
+            .audio
+            .as_ref()
+            .map_or(DEFAULT_SAMPLE_RATE, |audio| audio.clock().sample_rate());
+        (u128::from(micros) * u128::from(sample_rate) / 1_000_000) as u64
     }
 
     /// Clears playback state without touching the synth.
@@ -3232,8 +3514,7 @@ impl App {
         let (rows, _) = self.pattern_geometry();
         let stopping_row = self.playhead.min(rows.saturating_sub(1));
         self.playing = false;
-        self.play_events.clear();
-        self.play_next = 0;
+        self.playback = None;
         self.play_end_tick = 0;
         if follow {
             self.row = stopping_row;
@@ -3250,19 +3531,15 @@ impl App {
     /// that a longer child would not be silenced mid-note if the engine ever
     /// allows one to outlive its parent.
     pub fn other_patterns_playing(&self) -> bool {
+        // Only meaningful once the main pattern's rows are done: a macro may
+        // have spawned a child that is still active, in which case the engine
+        // has not gone idle yet.
         self.playing
+            && self.play_tick >= self.play_end_tick
             && self
-                .play_events
-                .get(self.play_next)
-                .is_some_and(|event| event.tick >= self.play_end_tick)
-    }
-
-    /// The tick playback must reach: the end of the pattern's rows, or the
-    /// last event when a child pattern runs past it.
-    fn playback_horizon(&self) -> u64 {
-        self.play_events.last().map_or(self.play_end_tick, |event| {
-            event.tick.max(self.play_end_tick)
-        })
+                .playback
+                .as_ref()
+                .is_some_and(|playback| !playback.renderer().engine().is_idle())
     }
 
     /// Stops playback and releases every sounding note.
@@ -3278,65 +3555,49 @@ impl App {
         self.stop_playback();
     }
 
-    /// How long until the next event is due, or `None` when not playing.
+    /// How long the event loop may sleep before extending the render window.
     ///
-    /// The event loop sleeps for this long instead of a fixed frame interval,
-    /// so an event leaves when it is due rather than at the end of the next
-    /// frame. When no event is left, the answer is the time until the end of
-    /// the pattern, so the loop still wakes up to stop.
+    /// Playback must keep the horizon ahead of the audio clock, so while
+    /// playing the loop wakes often enough to refill it; when stopped it waits
+    /// the caller's frame cap.
     pub fn next_event_in(&self) -> Option<Duration> {
-        if !self.playing {
-            return None;
+        if self.playing {
+            Some(Duration::from_millis(2))
+        } else {
+            None
         }
-        let tpb = self.project.composition.tpb();
-        let micros_per_tick = self.project.composition.bpm().micros_per_tick(tpb);
-        if micros_per_tick <= 0.0 {
-            return None;
-        }
-        let horizon = self.playback_horizon();
-        let next_tick = self
-            .play_events
-            .get(self.play_next)
-            .map_or(horizon, |event| event.tick)
-            .min(horizon);
-        let ticks = next_tick.saturating_sub(self.play_tick);
-        // `play_micros` already holds the fraction of a tick consumed so far.
-        let micros = ticks as f64 * micros_per_tick - self.play_micros;
-        Some(Duration::from_micros(micros.max(0.0) as u64))
     }
 
-    /// Advances playback by a wall-clock delta, sending due events.
+    /// Advances playback by a wall-clock delta: the display clock, the render
+    /// window, and the stop condition.
     pub fn tick_playback(&mut self, delta_micros: u64) {
         if !self.playing {
             return;
         }
         let tpb = self.project.composition.tpb();
         let micros_per_tick = self.project.composition.bpm().micros_per_tick(tpb);
-        if micros_per_tick <= 0.0 {
-            return;
-        }
-        self.play_micros += delta_micros as f64;
-        let whole_ticks = (self.play_micros / micros_per_tick) as u64;
-        if whole_ticks > 0 {
-            self.play_micros -= whole_ticks as f64 * micros_per_tick;
-            self.play_tick += whole_ticks;
+        if micros_per_tick > 0.0 {
+            self.play_micros += delta_micros as f64;
+            let whole_ticks = (self.play_micros / micros_per_tick) as u64;
+            if whole_ticks > 0 {
+                self.play_micros -= whole_ticks as f64 * micros_per_tick;
+                self.play_tick += whole_ticks;
+            }
         }
 
-        // Send whatever is due at the current tick, even when no whole tick
-        // elapsed: an event sitting exactly on the tick we are already at (the
-        // first event of the start row, say) must leave now rather than after
-        // another tick. `next_event_in` reports zero for that case, so returning
-        // early here would make the event loop spin.
-        let mut due: Vec<Event> = Vec::new();
-        while self.play_next < self.play_events.len()
-            && self.play_events[self.play_next].tick <= self.play_tick
-        {
-            due.push(self.play_events[self.play_next].event.clone());
-            self.play_next += 1;
+        // The playback clock follows the audio clock when connected, and the
+        // wall clock otherwise (so playback still works with no backend).
+        self.play_frame = match self.audio.as_ref() {
+            Some(audio) => audio.clock().now_frames().value(),
+            None => self
+                .play_frame
+                .saturating_add(self.frames_for(delta_micros)),
+        };
+        self.advance_playback();
+        if !self.playing {
+            return;
         }
-        for event in due {
-            self.send(&event);
-        }
+
         let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
         self.playhead = (self.play_tick / row_len) as usize;
         if self.mode.follows_playback() {
@@ -3344,8 +3605,8 @@ impl App {
             self.row = self.playhead.min(rows.saturating_sub(1));
         }
         // Stop at the end of the pattern, not when the last event has been
-        // sent: trailing empty rows still belong to the pattern. A longer child
-        // pattern would keep playing past this point, so only release when
+        // rendered: trailing empty rows still belong to the pattern. A longer
+        // child pattern keeps playing past this point, so only release when
         // nothing else is still sounding.
         if self.play_tick >= self.play_end_tick && !self.other_patterns_playing() {
             self.all_notes_off();
@@ -4026,7 +4287,6 @@ mod tests {
     use super::*;
     use crate::test_support::{cwd_guard, cwd_lock};
     use mtrak_core::event::MacroCall;
-    use mtrak_midi::MockBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -4267,20 +4527,21 @@ mod tests {
             slot.value = note(67, 100);
             slot.offset = 3;
         }
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
+
         app.start_playback();
         app.tick_playback(25_000);
         app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.apply(Action::ClearBlock);
         assert_eq!(slot_value(&app, 0, 0), None);
+        // Keep playing past where the cleared note would have sounded.
+        app.tick_playback(300_000);
         assert!(
-            !app.play_events.iter().any(|timed| {
-                matches!(
-                    &timed.event,
-                    Event::Channel(message)
-                        if message.kind == ChannelKind::NoteOn && message.data1 == Some(67)
-                )
+            !sent.borrow().iter().any(|message| {
+                message.len() >= 3 && message[0] & 0xF0 == 0x90 && message[1] == 67
             }),
-            "the cleared cell's pending event is not in the rebuilt stream"
+            "the cleared cell's pending event is not emitted"
         );
     }
 
@@ -4723,11 +4984,8 @@ mod tests {
     #[test]
     fn quitting_during_playback_releases_every_channel() {
         let mut app = app_with(4, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         app.start_playback();
         app.handle_key(Key::ctrl(KeyCode::Char('q')));
@@ -5060,11 +5318,8 @@ mod tests {
     #[test]
     fn play_auditions_without_mutating_or_advancing() {
         let mut app = app_with(8, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         assert_eq!(app.mode(), Mode::Edit);
         app.handle_key(Key::ctrl(KeyCode::Char('p')));
@@ -5229,11 +5484,8 @@ mod tests {
             slot.value = note(67, 100);
             slot.offset = 3;
         }
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         app.start_playback();
         app.tick_playback(25_000);
@@ -5454,11 +5706,8 @@ mod tests {
     #[test]
     fn command_pause_sends_all_notes_off() {
         let mut app = app_with(8, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
         app.start_playback();
         app.handle_key(Key::ch(':'));
         let messages = sent.borrow().clone();
@@ -5507,11 +5756,8 @@ mod tests {
     #[test]
     fn note_entry_auditions_with_the_inherited_channel_and_velocity() {
         let mut app = app_with(4, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
         app.project
             .composition
             .pattern_mut(PatternId(0))
@@ -5525,11 +5771,8 @@ mod tests {
     #[test]
     fn audition_sends_through_the_selected_port() {
         let mut app = app_with(4, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
         app.handle_key(Key::ctrl(KeyCode::Char('r')));
         app.handle_key(Key::ch('z'));
         assert_eq!(sent.borrow().as_slice(), &[vec![0x90, 60, 100]]);
@@ -5555,11 +5798,8 @@ mod tests {
     #[test]
     fn alt_period_sends_all_notes_off_on_every_channel() {
         let mut app = app_with(4, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         app.handle_key(Key::alt(KeyCode::Char('.')));
         let messages = sent.borrow().clone();
@@ -5580,11 +5820,8 @@ mod tests {
         // A user-initiated stop can land mid-note, so it must not leave notes
         // hanging.
         let mut app = app_with(4, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         app.start_playback();
         assert!(app.is_playing());
@@ -5608,11 +5845,8 @@ mod tests {
         // Reaching the end of the only playing pattern is a stop like any
         // other, so a trailing note-on without a note-off must not ring.
         let mut app = app_with(4, 1);
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         app.start_playback();
         assert!(!app.other_patterns_playing());
@@ -5656,11 +5890,8 @@ mod tests {
                 )),
             );
 
-        let backend = MockBackend::new(&["out"]);
-        let sent = backend.sent_handle();
-        let mut manager = OutputManager::new(Box::new(backend) as Box<dyn MidiBackend>);
-        manager.select(0).unwrap();
-        app.set_midi(manager);
+        let (midi, sent) = RecordingMidi::new();
+        app.set_midi(Box::new(midi));
 
         // 24 TPB / 4 LPB = 6 ticks per row: the parent is 2 rows (12 ticks), the
         // child 4 rows (24 ticks). At 120 BPM a tick is ~20833 µs.
@@ -7121,6 +7352,174 @@ mod tests {
         );
         assert!(first.exists());
         assert!(!canonical_dir.join("sub").join("first.mid").exists());
+    }
+
+    /// A macro host whose macro starts one sine voice, for the audio-path test.
+    struct VoiceFactory;
+    struct VoiceMacro {
+        started: bool,
+    }
+
+    impl MacroFactory for VoiceFactory {
+        fn create(&mut self, _call: MacroCall) -> Option<Box<dyn mtrak_engine::macros::Macro>> {
+            Some(Box::new(VoiceMacro { started: false }))
+        }
+    }
+
+    impl mtrak_engine::macros::Macro for VoiceMacro {
+        fn resume(&mut self, ctx: &mut mtrak_engine::macros::MacroCtx) -> Option<u64> {
+            if self.started {
+                return None;
+            }
+            self.started = true;
+            ctx.voice(
+                mtrak_dsp::VoiceCommand::new(mtrak_dsp::GraphHandle::new(1, 0), &[440.0], 500_000)
+                    .unwrap(),
+            );
+            None
+        }
+    }
+
+    struct VoiceHost;
+
+    impl MacroHost for VoiceHost {
+        fn factory(&self) -> Option<Box<dyn MacroFactory>> {
+            Some(Box::new(VoiceFactory))
+        }
+
+        fn reload(
+            &mut self,
+            _modules: &BTreeMap<u8, String>,
+        ) -> Result<Vec<ProjectCommand>, String> {
+            Ok(Vec::new())
+        }
+
+        fn runtime(&self, version: u32) -> Option<mtrak_dsp::Runtime> {
+            let mut builder = mtrak_dsp::GraphBuilder::standard();
+            let freq = builder.input("freq");
+            let out = builder.sine(freq).unwrap();
+            let compiled =
+                std::sync::Arc::new(mtrak_dsp::compile(&builder.finish(out).unwrap()).unwrap());
+            Some(mtrak_dsp::Runtime::new(
+                version,
+                vec![mtrak_dsp::GraphRuntime::single(compiled)],
+            ))
+        }
+    }
+
+    #[test]
+    fn playback_renders_audio_through_the_output_boundary() {
+        // The app's render-ahead fills the command queue and the fake backend
+        // consumes it exactly like the native PipeWire callback (decision D13).
+        let mut app = app_with(4, 1);
+        app.project
+            .composition
+            .pattern_mut(PatternId(0))
+            .unwrap()
+            .set_value(0, 0, Some(MacroCall::new(0x40, 0, 0, 0)));
+        app.set_macro_host(Box::new(VoiceHost));
+
+        let quantum = 256usize;
+        let (control, engine) = mtrak_output::audio_channels(
+            48_000,
+            24,
+            mtrak_output::MAX_QUANTUM,
+            64,
+            64,
+            Box::new(mtrak_output::NullMidi),
+        );
+        app.set_audio(control);
+        let mut backend = mtrak_output::FakeBackend::new(engine, quantum);
+        let quantum_micros = quantum as u64 * 1_000_000 / 48_000;
+
+        app.start_playback();
+        let mut peak = 0.0f32;
+        for _ in 0..40 {
+            backend.run_quantum();
+            app.tick_playback(quantum_micros);
+            for sample in backend.left() {
+                peak = peak.max(sample.abs());
+            }
+        }
+        assert!(peak > 0.0, "the sine voice produced audio");
+        assert!(app.playhead > 0, "the playhead advanced");
+    }
+
+    struct DiagMacro {
+        done: bool,
+    }
+
+    impl mtrak_engine::macros::Macro for DiagMacro {
+        fn resume(&mut self, ctx: &mut mtrak_engine::macros::MacroCtx) -> Option<u64> {
+            if self.done {
+                return None;
+            }
+            self.done = true;
+            ctx.push(mtrak_engine::macros::MacroAction::Diagnostic(
+                "graph construction is only allowed while a module is loaded".to_string(),
+            ));
+            None
+        }
+    }
+
+    struct DiagHost;
+
+    impl MacroHost for DiagHost {
+        fn factory(&self) -> Option<Box<dyn MacroFactory>> {
+            Some(Box::new(DiagFactory))
+        }
+
+        fn reload(
+            &mut self,
+            _modules: &BTreeMap<u8, String>,
+        ) -> Result<Vec<ProjectCommand>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct DiagFactory;
+
+    impl MacroFactory for DiagFactory {
+        fn create(&mut self, _call: MacroCall) -> Option<Box<dyn mtrak_engine::macros::Macro>> {
+            Some(Box::new(DiagMacro { done: false }))
+        }
+    }
+
+    #[test]
+    fn a_runtime_diagnostic_stops_playback() {
+        let mut app = app_with(4, 1);
+        app.project
+            .composition
+            .pattern_mut(PatternId(0))
+            .unwrap()
+            .set_value(0, 0, Some(MacroCall::new(0x40, 0, 0, 0)));
+        app.set_macro_host(Box::new(DiagHost));
+        app.start_playback();
+        app.tick_playback(25_000);
+        assert!(!app.is_playing(), "a runtime diagnostic stops playback");
+        let message = app.message().map(|m| m.text.clone()).unwrap_or_default();
+        assert!(message.contains("module is loaded"), "{message}");
+    }
+
+    /// A [`MidiSink`] that records the raw bytes it receives.
+    struct RecordingMidi {
+        sent: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    }
+
+    impl RecordingMidi {
+        fn new() -> (RecordingMidi, std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>) {
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let recorder = RecordingMidi { sent: sent.clone() };
+            (recorder, sent)
+        }
+    }
+
+    impl MidiSink for RecordingMidi {
+        fn send_event(&mut self, event: &Event) {
+            if let Ok(bytes) = event.to_midi_bytes() {
+                self.sent.borrow_mut().push(bytes);
+            }
+        }
     }
 
     struct FakeSource {

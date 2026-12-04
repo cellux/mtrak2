@@ -7,8 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dsp;
 pub mod fennel;
 pub mod macros;
+pub mod playback;
+pub mod render;
 pub mod rng;
 pub mod runtime;
 pub mod scheduler;

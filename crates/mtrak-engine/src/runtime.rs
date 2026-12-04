@@ -26,9 +26,11 @@ use mtrak_core::macros as core_macros;
 use mtrak_core::settings::{Scale, Settings};
 use mtrak_core::timing::Ticks;
 
+use crate::dsp::DspContext;
 use crate::fennel::{fennel_global_name, FennelCompiler};
 use crate::macros::{Macro, MacroAction, MacroCtx, MacroFactory, SettingChange};
 use crate::rng::{self, SplitMix64};
+use mtrak_dsp::StealingMode;
 
 /// Interval, in VM instructions, between instruction-budget hook checks.
 const HOOK_INTERVAL: u32 = 1_000;
@@ -107,6 +109,8 @@ struct RuntimeState {
     settings: Option<Settings>,
     track: usize,
     tick: Ticks,
+    /// The tempo at the current tick, in microseconds per quarter note.
+    tempo_micros: u32,
     /// The composition-seeded global series behind `math.random`.
     rng: Rc<RefCell<SplitMix64>>,
 }
@@ -130,6 +134,10 @@ struct Inner {
     live: usize,
     /// Cached display results, keyed by call and exposed context values.
     display_cache: HashMap<DisplayKey, DisplayResult>,
+    /// The graph builder and compiled graphs for this runtime.
+    dsp: Rc<RefCell<DspContext>>,
+    /// The compiled Fennel DSP library environment, copied into each module.
+    dsp_library: Option<Table>,
 }
 
 /// A cache key for one `display` invocation.
@@ -203,12 +211,36 @@ impl MacroRuntime {
             limits,
             live: 0,
             display_cache: HashMap::new(),
+            dsp: Rc::new(RefCell::new(DspContext::new())),
+            dsp_library: None,
         };
+        let inner = Rc::new(RefCell::new(inner));
+        let library = build_dsp_library(&lua, &inner, &compiler)?;
+        inner.borrow_mut().dsp_library = Some(library);
         Ok(MacroRuntime {
             lua,
             compiler,
-            inner: Rc::new(RefCell::new(inner)),
+            inner,
         })
+    }
+
+    /// Sets the runtime version stamped into new graph handles.
+    pub fn set_dsp_version(&self, version: u32) {
+        self.inner.borrow().dsp.borrow_mut().set_version(version);
+    }
+
+    /// The compiled graphs of the current runtime.
+    pub fn dsp_graphs(&self) -> Vec<mtrak_dsp::GraphRuntime> {
+        self.inner.borrow().dsp.borrow().graphs().to_vec()
+    }
+
+    /// Builds a publishable [`Runtime`](mtrak_dsp::Runtime) version.
+    ///
+    /// The version is stamped into new graph handles, so commands queued after
+    /// this carry it and existing voices keep earlier versions.
+    pub fn runtime(&self, version: u32) -> mtrak_dsp::Runtime {
+        self.set_dsp_version(version);
+        mtrak_dsp::Runtime::new(version, self.dsp_graphs())
     }
 
     /// Reseeds the global random series.
@@ -269,6 +301,7 @@ impl MacroRuntime {
             inner.loading.clear();
             inner.commands.borrow_mut().clear();
             inner.handlers.borrow_mut().clear();
+            inner.dsp.borrow_mut().reset();
         }
         self.validate()
     }
@@ -480,6 +513,10 @@ fn ensure_module(
         .cloned()
         .ok_or(MacroError::UnknownModule(id))?;
     inner.borrow_mut().loading.insert(id);
+    {
+        let dsp = inner.borrow().dsp.clone();
+        dsp.borrow_mut().begin_build();
+    }
 
     let outcome = (|| -> Result<Value, MacroError> {
         // Compile first: a Fennel error is a load/validation error and must not
@@ -519,8 +556,227 @@ fn ensure_module(
         }
         Ok(value)
     })();
+    {
+        let dsp = inner.borrow().dsp.clone();
+        dsp.borrow_mut().end_build();
+    }
     inner.borrow_mut().loading.remove(&id);
     outcome
+}
+
+/// The Fennel source of the user-facing DSP graph vocabulary.
+const DSP_LIBRARY_SOURCE: &str = include_str!("dsp_library.fnl");
+
+/// The globals the Fennel DSP library may reference.
+const DSP_LIBRARY_GLOBALS: &[&str] = &["dsp", "type"];
+
+fn dsp_error(error: crate::dsp::DspError) -> mlua::Error {
+    mlua::Error::RuntimeError(error.to_string())
+}
+
+/// Compiles the Fennel DSP library over the injected `dsp` primitives.
+fn build_dsp_library(
+    lua: &Lua,
+    inner: &Rc<RefCell<Inner>>,
+    compiler: &FennelCompiler,
+) -> Result<Table, MacroError> {
+    let env = lua.create_table()?;
+    install_dsp_primitives(lua, inner, &env)?;
+    let globals = lua.globals();
+    for name in SAFE_GLOBALS {
+        if let Ok(value) = globals.get::<Value>(*name) {
+            if !matches!(value, Value::Nil) {
+                env.set(*name, value)?;
+            }
+        }
+    }
+    let source = compiler
+        .compile_library(DSP_LIBRARY_SOURCE, DSP_LIBRARY_GLOBALS)
+        .map_err(|error| MacroError::Compiler(error.message))?;
+    let library: Table = lua
+        .load(&source)
+        .set_name("dsp-library.fnl")
+        .set_environment(env)
+        .eval()?;
+    Ok(library)
+}
+
+/// Extracts a node id from a tagged node table.
+fn node_id(value: &Value) -> mlua::Result<u32> {
+    if let Value::Table(table) = value {
+        if let Some(id) = table.get::<Option<i64>>("__node")? {
+            return Ok(id as u32);
+        }
+    }
+    Err(mlua::Error::RuntimeError(
+        "expected a graph node".to_string(),
+    ))
+}
+
+/// Extracts a graph id from a tagged graph table.
+fn graph_id(value: &Value) -> mlua::Result<u32> {
+    if let Value::Table(table) = value {
+        if let Some(id) = table.get::<Option<i64>>("__graph")? {
+            return Ok(id as u32);
+        }
+    }
+    Err(mlua::Error::RuntimeError(
+        "expected a graph handle".to_string(),
+    ))
+}
+
+/// Wraps a node id as a tagged table.
+fn node_value(lua: &Lua, id: u32) -> mlua::Result<Value> {
+    let table = lua.create_table()?;
+    table.set("__node", i64::from(id))?;
+    Ok(Value::Table(table))
+}
+
+/// Wraps a graph id as a tagged table.
+fn graph_value(lua: &Lua, id: u32) -> mlua::Result<Value> {
+    let table = lua.create_table()?;
+    table.set("__graph", i64::from(id))?;
+    Ok(Value::Table(table))
+}
+
+/// Injects the low-level `dsp` primitives into `env`.
+fn install_dsp_primitives(lua: &Lua, inner: &Rc<RefCell<Inner>>, env: &Table) -> mlua::Result<()> {
+    let dsp = lua.create_table()?;
+    let context = inner.borrow().dsp.clone();
+
+    let c = context.clone();
+    dsp.set(
+        "const",
+        lua.create_function(move |lua, value: f64| {
+            let id = c.borrow_mut().constant(value).map_err(dsp_error)?;
+            node_value(lua, id)
+        })?,
+    )?;
+
+    let c = context.clone();
+    dsp.set(
+        "input",
+        lua.create_function(move |lua, name: String| {
+            let id = c.borrow_mut().input(&name).map_err(dsp_error)?;
+            node_value(lua, id)
+        })?,
+    )?;
+
+    for (name, method) in [
+        (
+            "seconds",
+            DspContext::seconds as fn(&mut DspContext, u32) -> Result<u32, crate::dsp::DspError>,
+        ),
+        ("beats", DspContext::beats),
+        ("ticks", DspContext::ticks),
+        ("sine", DspContext::sine),
+    ] {
+        let c = context.clone();
+        dsp.set(
+            name,
+            lua.create_function(move |lua, value: Value| {
+                let id = method(&mut c.borrow_mut(), node_id(&value)?).map_err(dsp_error)?;
+                node_value(lua, id)
+            })?,
+        )?;
+    }
+
+    let c = context.clone();
+    dsp.set(
+        "adsr",
+        lua.create_function(
+            move |lua, (a, d, s, sd, r): (Value, Value, Value, Value, Value)| {
+                let id = c
+                    .borrow_mut()
+                    .adsr(
+                        node_id(&a)?,
+                        node_id(&d)?,
+                        node_id(&s)?,
+                        node_id(&sd)?,
+                        node_id(&r)?,
+                    )
+                    .map_err(dsp_error)?;
+                node_value(lua, id)
+            },
+        )?,
+    )?;
+
+    let c = context.clone();
+    dsp.set(
+        "mul",
+        lua.create_function(move |lua, (left, right): (Value, Value)| {
+            let id = c
+                .borrow_mut()
+                .mul(node_id(&left)?, node_id(&right)?)
+                .map_err(dsp_error)?;
+            node_value(lua, id)
+        })?,
+    )?;
+
+    let c = context.clone();
+    dsp.set(
+        "graph",
+        lua.create_function(move |lua, output: Value| {
+            let id = c.borrow_mut().graph(node_id(&output)?).map_err(dsp_error)?;
+            graph_value(lua, id)
+        })?,
+    )?;
+
+    let c = context.clone();
+    dsp.set(
+        "poly",
+        lua.create_function(move |lua, (graph, voices, mode): (Value, usize, String)| {
+            let mode = StealingMode::parse(&mode).ok_or_else(|| {
+                mlua::Error::RuntimeError(format!("unknown stealing mode {mode:?}"))
+            })?;
+            let id = c
+                .borrow_mut()
+                .poly(graph_id(&graph)?, voices, mode)
+                .map_err(dsp_error)?;
+            graph_value(lua, id)
+        })?,
+    )?;
+
+    let c = context.clone();
+    let shared = inner.borrow().shared.clone();
+    dsp.set(
+        "voice",
+        lua.create_function(move |_, (graph, params): (Value, Table)| {
+            let mut inputs = Vec::new();
+            for pair in params.pairs::<Value, Value>() {
+                let (key, value) = pair?;
+                let name = key
+                    .as_string()
+                    .map(|s| s.to_string_lossy())
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError("voice input keys must be strings".to_string())
+                    })?;
+                let number = match value {
+                    Value::Integer(integer) => integer as f64,
+                    Value::Number(number) => number,
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "voice input {name:?} must be a number"
+                        )))
+                    }
+                };
+                inputs.push((name, number));
+            }
+            let tempo = shared.borrow().tempo_micros;
+            let command = c
+                .borrow()
+                .voice(graph_id(&graph)?, &inputs, tempo)
+                .map_err(dsp_error)?;
+            shared
+                .borrow_mut()
+                .actions
+                .push(MacroAction::Voice(command));
+            Ok(())
+        })?,
+    )?;
+
+    env.set("dsp", dsp)?;
+    Ok(())
 }
 
 fn make_env(
@@ -758,6 +1014,18 @@ fn install_api(
         )?;
     }
 
+    // The Fennel DSP vocabulary is shared across modules: its functions close
+    // over the shared `dsp` primitives, so one compiled copy serves every env.
+    if let Some(library) = inner.borrow().dsp_library.clone() {
+        for pair in library.pairs::<Value, Value>() {
+            let (key, value) = pair?;
+            if let Some(name) = key.as_string() {
+                // Bind both the Fennel name and its mangled Lua spelling.
+                bind(env, &name.to_string_lossy(), value)?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -818,6 +1086,7 @@ impl LuaMacro {
             state.settings = Some(ctx.settings());
             state.track = ctx.track;
             state.tick = ctx.tick;
+            state.tempo_micros = ctx.tempo_micros();
         }
         let steps = {
             let inner = self.inner.borrow();
@@ -1080,6 +1349,120 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn midi_hz(note: u8) -> f64 {
+        440.0 * 2f64.powf((f64::from(note) - 69.0) / 12.0)
+    }
+
+    #[test]
+    fn builtin_sine_macro_starts_a_voice() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        let engine = run(pattern_with_macro(0x03, 60, 100), &runtime);
+        let voices = engine.voices();
+        assert_eq!(voices.len(), 1, "diagnostics: {:?}", engine.diagnostics());
+        let command = &voices[0].command;
+        assert!((command.get(0).unwrap() - midi_hz(60)).abs() < 1e-6);
+        assert!((command.get(1).unwrap() - 100.0 / 127.0).abs() < 1e-9);
+        // The internal voice is separate from external MIDI output.
+        assert!(engine.output().is_empty());
+    }
+
+    #[test]
+    fn builtin_sine_macro_rejects_out_of_range_arguments() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        let engine = run(pattern_with_macro(0x03, 200, 100), &runtime);
+        assert!(engine.voices().is_empty());
+        assert!(
+            engine
+                .diagnostics()
+                .iter()
+                .any(|d| d.contains("MIDI range")),
+            "{:?}",
+            engine.diagnostics()
+        );
+    }
+
+    #[test]
+    fn graph_construction_from_run_is_rejected() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(0x50, "(fn run [ctx a b c] (graph (sine (input :freq))))")
+            .unwrap();
+        let engine = run(pattern_with_macro(0x50, 0, 0), &runtime);
+        assert!(
+            engine
+                .diagnostics()
+                .iter()
+                .any(|d| d.contains("only allowed while a module is loaded")),
+            "{:?}",
+            engine.diagnostics()
+        );
+        assert!(engine.voices().is_empty());
+    }
+
+    #[test]
+    fn user_module_builds_a_graph_and_starts_a_voice() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(
+                0x51,
+                r#"
+                (local voice-graph (graph (mul (sine (input :freq)) (input :amp))))
+                (local poly-voice (poly 4 :oldest voice-graph))
+                (fn run [ctx a b c] (voice poly-voice {:freq 440 :amp 0.5}))
+                "#,
+            )
+            .unwrap();
+        let engine = run(pattern_with_macro(0x51, 0, 0), &runtime);
+        let voices = engine.voices();
+        assert_eq!(voices.len(), 1, "diagnostics: {:?}", engine.diagnostics());
+        assert_eq!(voices[0].command.get(0), Some(440.0));
+        assert_eq!(voices[0].command.get(1), Some(0.5));
+    }
+
+    #[test]
+    fn bare_graph_is_triggerable_as_a_monophonic_pool() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(
+                0x53,
+                r#"
+                (local mono (graph (mul (sine (input :freq)) (input :amp))))
+                (fn run [ctx a b c] (voice mono {:freq 440 :amp 0.5}))
+                "#,
+            )
+            .unwrap();
+        let engine = run(pattern_with_macro(0x53, 0, 0), &runtime);
+        let voices = engine.voices();
+        assert_eq!(voices.len(), 1, "diagnostics: {:?}", engine.diagnostics());
+        assert_eq!(voices[0].command.get(0), Some(440.0));
+        assert_eq!(voices[0].command.get(1), Some(0.5));
+    }
+
+    #[test]
+    fn voice_rejects_an_unknown_input() {
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(
+                0x52,
+                r#"
+                (local voice-graph (graph (sine (input :freq))))
+                (local poly-voice (poly 2 :reject voice-graph))
+                (fn run [ctx a b c] (voice poly-voice {:nope 1}))
+                "#,
+            )
+            .unwrap();
+        let engine = run(pattern_with_macro(0x52, 0, 0), &runtime);
+        assert!(engine.voices().is_empty());
+        assert!(
+            engine
+                .diagnostics()
+                .iter()
+                .any(|d| d.contains("not declared")),
+            "{:?}",
+            engine.diagnostics()
+        );
     }
 
     #[test]
@@ -1816,7 +2199,7 @@ mod tests {
     #[test]
     fn undefined_builtins_and_reserved_ranges_are_rejected() {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
-        assert!(runtime.create_macro(MacroCall::new(0x03, 0, 0, 0)).is_err());
+        assert!(runtime.create_macro(MacroCall::new(0x04, 0, 0, 0)).is_err());
         // `0x80` is now an ordinary (unloaded) user module.
         assert!(runtime.create_macro(MacroCall::new(0x80, 0, 0, 0)).is_err());
         // Module `00` always resolves, even with no authored source.

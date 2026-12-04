@@ -9,6 +9,7 @@ description = "Deterministic scheduler and sandboxed Fennel macro runtime for mt
 
 [dependencies]
 mtrak-core.workspace = true
+mtrak-dsp.workspace = true
 thiserror.workspace = true
 
 [dependencies.mlua]

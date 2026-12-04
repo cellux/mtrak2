@@ -220,6 +220,18 @@ impl TempoMap {
         self.segments[0].micros_per_quarter
     }
 
+    /// Replaces the whole map with a single tempo from tick 0.
+    ///
+    /// Reuses the existing storage, so it never allocates; the audio thread
+    /// uses it to retune its timeline to a voice's activation tempo.
+    pub fn set_single(&mut self, micros_per_quarter: u32) {
+        self.segments.clear();
+        self.segments.push(TempoSegment {
+            start_tick: 0,
+            micros_per_quarter,
+        });
+    }
+
     /// Inserts or replaces a tempo change at `tick`.
     pub fn insert(&mut self, tick: Ticks, micros_per_quarter: u32) {
         match self.segments.binary_search_by_key(&tick, |s| s.start_tick) {
@@ -269,6 +281,39 @@ impl TempoMap {
     /// The elapsed microseconds from tick 0 to `tick`.
     pub fn time_at(&self, tick: Ticks, tpb: u32) -> u64 {
         self.micros_between(0, tick, tpb)
+    }
+
+    /// The exact tempo integral between two ticks, in tick-microseconds.
+    ///
+    /// The result is `sum(ticks_in_segment * micros_per_quarter)`, an integer
+    /// with no division, so a caller can convert it to samples with a single
+    /// rounding step (decision D1).
+    pub fn weighted_micros(&self, from: Ticks, to: Ticks) -> i128 {
+        if to <= from {
+            return 0;
+        }
+        let mut total: i128 = 0;
+        let mut cursor = from;
+        for (index, segment) in self.segments.iter().enumerate() {
+            let segment_end = self
+                .segments
+                .get(index + 1)
+                .map(|s| s.start_tick)
+                .unwrap_or(u64::MAX);
+            if segment_end <= cursor {
+                continue;
+            }
+            let start = cursor.max(segment.start_tick);
+            let end = segment_end.min(to);
+            if end > start {
+                total += (end - start) as i128 * i128::from(segment.micros_per_quarter);
+            }
+            cursor = end;
+            if cursor >= to {
+                break;
+            }
+        }
+        total
     }
 
     /// The segments, in tick order.

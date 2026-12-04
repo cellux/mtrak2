@@ -9,6 +9,7 @@ use mtrak_core::composition::PatternId;
 use mtrak_core::event::{Event, MacroCall};
 use mtrak_core::settings::Settings;
 use mtrak_core::timing::Ticks;
+use mtrak_dsp::VoiceCommand;
 
 /// A setting value a macro asked to change.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -22,10 +23,12 @@ pub enum SettingChange {
 }
 
 /// An effect requested by a running macro.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum MacroAction {
     /// Emit a MIDI/custom event at the current tick.
     Emit(Event),
+    /// Start an internal audio voice at the current tick.
+    Voice(VoiceCommand),
     /// Trigger a child pattern on the invoking track.
     Trigger(PatternId),
     /// Stop the invoking track's coroutines and child instances.
@@ -54,18 +57,28 @@ pub struct MacroCtx {
     /// The composition's random seed, exposed to macros as `ctx.seed`.
     seed: u64,
     settings: Settings,
+    /// The tempo in microseconds per quarter note at this tick.
+    tempo_micros: u32,
     actions: Vec<MacroAction>,
 }
 
 impl MacroCtx {
     /// Creates a context for a macro resumed at `tick` on `track`.
-    pub fn new(tick: Ticks, track: usize, tpb: u32, seed: u64, settings: Settings) -> Self {
+    pub fn new(
+        tick: Ticks,
+        track: usize,
+        tpb: u32,
+        seed: u64,
+        settings: Settings,
+        tempo_micros: u32,
+    ) -> Self {
         MacroCtx {
             tick,
             track,
             tpb,
             seed,
             settings,
+            tempo_micros,
             actions: Vec::new(),
         }
     }
@@ -80,6 +93,11 @@ impl MacroCtx {
         self.tpb
     }
 
+    /// The tempo at this tick, in microseconds per quarter note.
+    pub fn tempo_micros(&self) -> u32 {
+        self.tempo_micros
+    }
+
     /// The composition's random seed.
     pub fn seed(&self) -> u64 {
         self.seed
@@ -88,6 +106,11 @@ impl MacroCtx {
     /// Requests that `event` be emitted at the current tick.
     pub fn emit(&mut self, event: Event) {
         self.actions.push(MacroAction::Emit(event));
+    }
+
+    /// Requests that an internal audio voice be started at the current tick.
+    pub fn voice(&mut self, command: VoiceCommand) {
+        self.actions.push(MacroAction::Voice(command));
     }
 
     /// Requests a child pattern be triggered on the invoking track.
