@@ -54,9 +54,20 @@ keyboard input, TUI edits, and playback ticks.
 ## D6 — `/eval` stops playback first; `/play` validates before stopping
 
 `handle_request` calls `app.stop_playback_and_release()` before evaluating an
-`/eval` form. Playback remains stopped afterwards. `/play` validates the
-requested pattern and row, ensures macros are ready, and only then stops and
-replaces playback. An invalid `/play` leaves existing playback untouched.
+`/eval` form. Playback remains stopped afterwards, whether or not the form
+mutated anything.
+
+No attempt is made to guess a form's effects. Static side-effect analysis of
+Fennel is unsound (aliasing, higher-order calls, dynamic indexing), and a
+post-hoc "did it mutate?" check would rest on a marker every future mutator must
+remember. The *endpoint* encodes intent instead: `/status` is the read-only
+route that never touches the transport and carries the full diagnostic snapshot
+(D7), so a client that wants to watch playback has a safe channel and one that
+wants to evaluate code gets the transport stopped.
+
+`/play` validates the requested pattern and row, ensures macros are ready, and
+only then stops and replaces playback. An invalid `/play` leaves existing
+playback untouched.
 
 ## D7 — REPL mutations mark dirty and clear TUI undo
 

@@ -509,9 +509,128 @@ cycle in real time.
 Proof: `cargo test --workspace` (562 passed), fmt, clippy clean; the user
 confirmed the audible grid is gone.
 
+## 2026-12-04 — Testing the modular synth through the REPL
+
+Driving the synth end to end from the live REPL (a release build with `--repl`)
+needed two things: a way to *see* what the audio thread is doing, and a fix for
+the path that gets a REPL-authored module there.
+
+### `mtrak.audio`, a read-only diagnostic namespace
+
+Triggering synthesis is only half a test; without observability a missing sound
+is indistinguishable from a silent one. The REPL gained `(mtrak.audio.connected?)`,
+`(mtrak.audio.status)`, `(mtrak.audio.graphs)`, `(mtrak.audio.faults)`, and
+`(mtrak.audio.clear-faults)`. They are backed by `Fault::kind()`,
+`Faults::raised()` (read-only, does not consume), a per-quantum peak level
+published into `SharedClock`, and `AudioControl::current_runtime()`.
+
+`AudioStatus` reports the **published** runtime — the one the audio thread is
+using — falling back to the host when no backend is attached. The host can hold a
+newer build that was never handed over, so reading the host would have hidden the
+bug below.
+
+### Bug: REPL module edits never reached the audio thread
+
+`macros.create`/`update`/`replace-form`/`reload-all` reloaded the host's runtime
+but never called `adopt_reloaded_runtime`, so the new runtime was not published
+and the renderer's macro factory was not swapped. `macros.delete` removed the
+module without republishing at all. A REPL-authored module could therefore never
+be triggered: the renderer dropped the unknown macro and no fault was raised.
+
+`repl_apply_module_source` and `repl_reload_all` now publish, and a new
+`repl_publish_runtime` covers the delete path. Regression test
+`a_repl_module_edit_publishes_the_new_runtime`. The bug was found by comparing the
+built-in `0x03` sine (peak 0.19) with a freshly created module `0x40` (peak 0.0,
+no faults) — exactly the silent failure the peak meter exists to expose.
+
+Verified through the REPL: a six-voice plucked-sine module compiles, publishes
+(runtime version and graph count both move), and sounds (`peak` ≈ 0.18);
+`update`, `delete`, and re-`create` all republish, dropping the graph count from
+4 to 2 and back. An AM variant with a bipolar `(sine 7)` in the gain path rings
+the tone and was audibly a tremolo, confirming `mul` on two signals.
+
+### Observations from the pass
+
+- `mtrak.macros.validate` is a *syntax/global* check (Fennel→Lua only). Graph
+errors such as `(mul x)` with a missing operand surface from `create`, which runs
+the module; errors inside `run` only surface when a voice is triggered.
+- The DSL vocabulary is `const, input, seconds, beats, ticks, sine, adsr, mul`.
+With no summing node, the only structure beyond a plain voice is amplitude/ring
+modulation. A `add`/mix node would unlock additive patches.
+- A slot naming a module that does not exist is silently ignored (no fault),
+consistent with the renderer dropping unknown macros. Worth a diagnostic if it
+ever matters.
+
+## 2026-12-04 — Driving the modular synth from the REPL
+
+Testing "a tune inside a macro's `run` using one poly voice" against the live
+release build exercised the whole chain and produced a new diagnostic surface
+plus one lasting clarification of the REPL/transport contract.
+
+### The test
+
+One user module, one slot, one `poly` pool; `run` sequences the notes itself:
+
+```fennel
+(local pluck (graph (mul (sine (input :freq))
+                         (mul (input :amp)
+                              (adsr (seconds 0.004) (seconds 0.08) 0.6
+                                    (seconds 0.1) (seconds 0.25))))))
+(local synth (poly 6 :oldest pluck))
+(local tune [60 62 64 65 67 69 71 72])
+(fn run [ctx _ _ _]
+  (each [i n (ipairs tune)]
+    (voice synth {:freq (midi->hz n) :amp (- 0.85 (* 0.1 i))})
+    (wait 1)))
+```
+
+Sampling `/status` at 25 ms shows eight plucks one beat apart (0.0 … 3.5 s) with
+a strictly descending peak — the per-note amplitude ramp — so the notes played
+in order from the one call. `wait` counts beats and resumes the coroutine once
+per beat (TPB 24). Pinned deterministically in `mtrak-engine` by
+`a_macro_plays_a_tune_inside_run_with_waits` (voices at ticks 0, 24, 48 with the
+right frequencies).
+
+### `/status` is the diagnostic endpoint; `/eval` stops the transport
+
+Sampling with `/eval` made the tune look like it stopped after one note: the
+already-started voice kept rendering its envelope while the transport was
+already down. The cause is D6 — `/eval` stops playback first, deliberately — and
+the probes built on it were themselves the bug.
+
+A first attempt made only *mutating* evals stop playback by comparing
+`App::project_revision()`. It worked, but it decided "did the project change"
+after the fact and rested on every mutator remembering to bump the revision. The
+settled design encodes intent in the endpoint instead:
+
+- `/eval` stops the transport first, always. A form's effects are not inferred:
+  static side-effect analysis of Fennel is unsound, and a post-hoc check needs a
+  marker every future mutator must remember.
+- `/status` never touches the transport and carries the complete snapshot:
+  transport (`playing`, `row`, `start-row`, `tick`, `end-tick`, `armed`,
+  `stop-reason`, `message`, `error`), the audio runtime (`peak`, `frames`,
+  `quantum`, `rate`, `queue-*`, `runtime-version`, `faults`), and `graphs`
+  (voices/mode/inputs/operations per graph).
+
+`docs/20261127-repl/DECISIONS.md` D6 records that reasoning.
+
+### New read-only surface
+
+- `mtrak.audio`: `connected?`, `status`, `graphs`, `faults`, `clear-faults`.
+- `Fault::kind()`, `Faults::raised()` (read-only, non-consuming).
+- A per-quantum peak level on `SharedClock`, published from the audio callback.
+- `AudioControl::current_runtime()`; `App::audio_status()` reports the
+  **published** runtime, so it cannot claim a graph the audio thread lacks.
+- `App::{playback_tick, playback_end_tick, playback_armed, stop_reason}` for the
+  transport half of `/status`.
+
+The eval-based `mtrak.repl.status` / `mtrak.repl.message` added along the way
+were removed again: an eval stops playback, so a "read playback" call through one
+always reported stopped.
+
 ## HANDOFF
 
-The milestone is built end to end and the full gate is green (562 tests,
+The milestone is built end to end and the full gate is green (570 tests,
 `clippy -D warnings`, `fmt --check`). What remains:
 
 - **Real disconnect detection.** Killing the daemon does not raise a fault today;

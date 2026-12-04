@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod audio_status;
 pub mod browser;
 pub mod chooser;
 pub mod clipboard;
@@ -27,6 +28,7 @@ pub use app::{
     App, BrushHeight, BrushWidth, ChooserClipboard, MacroHost, Message, Mode, ProjectCommand, Rect,
     Screen, Selection,
 };
+pub use audio_status::{AudioStatus, FaultInfo, GraphStatus};
 pub use browser::{Browser, Entry, EntryKind};
 pub use command::{parse as parse_command, Command};
 pub use key::{Action, Key, KeyCode};

@@ -26,7 +26,7 @@ pub const ROUTES: &[&str] = &["/eval", "/play", "/stop", "/repl/reset", "/status
 
 /// The `mtrak` namespaces installed for every evaluation.
 pub const NAMESPACES: &[&str] = &[
-    "patterns", "macros", "settings", "project", "events", "repl",
+    "patterns", "macros", "settings", "project", "events", "audio", "repl",
 ];
 
 /// The settings keys accepted by `mtrak.settings`.
@@ -63,6 +63,7 @@ pub fn install_api<'scope, 'env>(
     install_macros(scope, lua, &mtrak, app, compiler)?;
     install_settings(scope, lua, &mtrak, app)?;
     install_project(scope, lua, &mtrak, app)?;
+    install_audio(scope, lua, &mtrak, app)?;
     install_repl(scope, lua, &mtrak, globals, compiler)?;
     crate::events::install_events(lua, &mtrak)?;
     api.set("mtrak", mtrak)?;
@@ -585,9 +586,12 @@ fn install_macros<'scope, 'env>(
             }
             let mut modules = app.project().modules.clone();
             modules.remove(&id);
+            // Validate the removal (which reloads the host) before committing.
             app.repl_validate_modules(&modules)
                 .map_err(mlua::Error::RuntimeError)?;
             app.repl_project_mut().modules.remove(&id);
+            // Drop the graph on the audio thread too.
+            app.repl_publish_runtime();
             app.repl_mark_mutated();
             Ok(())
         })?,
@@ -862,6 +866,122 @@ fn install_project<'scope, 'env>(
 
     mtrak.set("project", project)?;
     Ok(())
+}
+
+/// Installs `mtrak.audio`, the read-only view of the live audio runtime.
+///
+/// Triggering synthesis is only half of a test; these accessors report whether a
+/// backend is attached, where the clock is, which graphs the runtime holds, the
+/// peak level of the last quantum, and any faults — all without touching the
+/// real-time path.
+fn install_audio<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    lua: &'env Lua,
+    mtrak: &Table,
+    app: &'scope RefCell<&'env mut App>,
+) -> mlua::Result<()> {
+    let audio = lua.create_table()?;
+
+    audio.set(
+        "connected?",
+        scope.create_function(|_, ()| Ok(app.borrow().audio_status().connected))?,
+    )?;
+
+    audio.set(
+        "status",
+        scope.create_function(|lua, ()| audio_status_table(lua, &app.borrow().audio_status()))?,
+    )?;
+
+    audio.set(
+        "graphs",
+        scope.create_function(|lua, ()| {
+            let status = app.borrow().audio_status();
+            graphs_table(lua, &status)
+        })?,
+    )?;
+
+    audio.set(
+        "faults",
+        scope.create_function(|lua, ()| {
+            let status = app.borrow().audio_status();
+            let faults = lua.create_table()?;
+            for (index, fault) in status.faults.iter().enumerate() {
+                let entry = lua.create_table()?;
+                entry.set("kind", fault.kind)?;
+                entry.set("message", fault.message)?;
+                faults.set(index + 1, entry)?;
+            }
+            Ok(faults)
+        })?,
+    )?;
+
+    audio.set(
+        "clear-faults",
+        scope.create_function(|_, ()| {
+            app.borrow().clear_audio_faults();
+            Ok(())
+        })?,
+    )?;
+
+    mtrak.set("audio", audio)?;
+    Ok(())
+}
+
+pub(crate) fn audio_status_table(
+    lua: &Lua,
+    status: &mtrak_tui::AudioStatus,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("connected", status.connected)?;
+    table.set("frames", to_integer(status.frames))?;
+    table.set("quantum", to_integer(status.quantum))?;
+    table.set("rate", i64::from(status.rate))?;
+    table.set("peak", f64::from(status.peak))?;
+    table.set("queue-capacity", to_integer(status.queue_capacity))?;
+    table.set("queue-used", to_integer(status.queue_used))?;
+    table.set("retired-versions", to_integer(status.retired_versions))?;
+    table.set("runtime-version", i64::from(status.runtime_version))?;
+    table.set("graph-count", to_integer(status.graphs.len()))?;
+    let faults = lua.create_table()?;
+    for (index, fault) in status.faults.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("kind", fault.kind)?;
+        entry.set("message", fault.message)?;
+        faults.set(index + 1, entry)?;
+    }
+    table.set("faults", faults)?;
+    Ok(table)
+}
+
+fn graph_table(lua: &Lua, graph: &mtrak_tui::GraphStatus) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("id", i64::from(graph.id))?;
+    table.set("voices", to_integer(graph.voices))?;
+    table.set("mode", graph.mode)?;
+    table.set("polyphonic", graph.polyphonic)?;
+    table.set("operations", to_integer(graph.operations))?;
+    table.set("mono-buffers", i64::from(graph.mono_buffers))?;
+    table.set("state-words", i64::from(graph.state_words))?;
+    let inputs = lua.create_table()?;
+    for (index, name) in graph.inputs.iter().enumerate() {
+        inputs.set(index + 1, name.as_str())?;
+    }
+    table.set("inputs", inputs)?;
+    Ok(table)
+}
+
+/// Every graph in the runtime. Shared by `mtrak.audio.graphs` and `/status`.
+pub(crate) fn graphs_table(lua: &Lua, status: &mtrak_tui::AudioStatus) -> mlua::Result<Table> {
+    let graphs = lua.create_table()?;
+    for (index, graph) in status.graphs.iter().enumerate() {
+        graphs.set(index + 1, graph_table(lua, graph)?)?;
+    }
+    Ok(graphs)
+}
+
+/// Widens an unsigned count to a Lua integer, saturating impossibly large values.
+fn to_integer<T: TryInto<i64>>(value: T) -> i64 {
+    value.try_into().unwrap_or(i64::MAX)
 }
 
 fn install_repl<'scope, 'env>(

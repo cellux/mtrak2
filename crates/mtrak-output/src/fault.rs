@@ -42,6 +42,17 @@ impl Fault {
         }
     }
 
+    /// A stable machine-readable name (kebab-case).
+    pub fn kind(self) -> &'static str {
+        match self {
+            Fault::UnknownGraph => "unknown-graph",
+            Fault::MidiOutput => "midi-output",
+            Fault::MidiOverflow => "midi-overflow",
+            Fault::Disconnected => "disconnected",
+            Fault::Renegotiated => "renegotiated",
+        }
+    }
+
     /// A human-readable message.
     pub fn message(self) -> &'static str {
         match self {
@@ -89,6 +100,17 @@ impl Faults {
             .find(|fault| bits & (1 << fault.index()) != 0)
     }
 
+    /// Every fault that is currently set, lowest index first.
+    ///
+    /// Read-only, so a diagnostic can report faults without consuming them.
+    pub fn raised(&self) -> Vec<Fault> {
+        let bits = self.bits.load(Ordering::Acquire);
+        Fault::ALL
+            .into_iter()
+            .filter(|fault| bits & (1 << fault.index()) != 0)
+            .collect()
+    }
+
     /// Removes and returns the lowest-indexed fault that is set.
     pub fn take(&self) -> Option<Fault> {
         let fault = self.peek()?;
@@ -124,6 +146,32 @@ mod tests {
         assert_eq!(faults.take(), Some(Fault::Disconnected));
         assert_eq!(faults.take(), None);
         assert!(!faults.is_set());
+    }
+
+    #[test]
+    fn reports_every_raised_fault_without_consuming_it() {
+        let faults = Faults::new();
+        faults.raise(Fault::Disconnected);
+        faults.raise(Fault::UnknownGraph);
+        assert_eq!(
+            faults.raised(),
+            vec![Fault::UnknownGraph, Fault::Disconnected]
+        );
+        // Reading does not clear.
+        assert_eq!(faults.raised().len(), 2);
+        assert!(faults
+            .raised()
+            .iter()
+            .any(|fault| fault.kind() == "disconnected"));
+    }
+
+    #[test]
+    fn every_fault_has_a_stable_kind() {
+        assert_eq!(Fault::UnknownGraph.kind(), "unknown-graph");
+        assert_eq!(Fault::MidiOutput.kind(), "midi-output");
+        assert_eq!(Fault::MidiOverflow.kind(), "midi-overflow");
+        assert_eq!(Fault::Disconnected.kind(), "disconnected");
+        assert_eq!(Fault::Renegotiated.kind(), "renegotiated");
     }
 
     #[test]

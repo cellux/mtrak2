@@ -237,6 +237,7 @@ impl AudioEngine {
         self.block_start = AudioFrame(block_end);
         if let Some(clock) = self.clock.as_ref() {
             clock.set_quantum(nframes);
+            clock.publish_peak(block_peak(&left[..nframes], &right[..nframes]));
             clock.publish(self.block_start);
         }
     }
@@ -334,6 +335,15 @@ impl AudioEngine {
     }
 }
 
+/// The largest absolute sample across both channels of a rendered block.
+///
+/// Used to publish a level meter from the real-time callback without a lock.
+fn block_peak(left: &[f32], right: &[f32]) -> f32 {
+    left.iter()
+        .chain(right.iter())
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +404,26 @@ mod tests {
         assert!(left[8..].iter().any(|sample| *sample != 0.0));
         assert_eq!(left, right);
         assert_eq!(engine.runtime_version(), Some(0));
+    }
+
+    #[test]
+    fn publishes_the_rendered_block_peak() {
+        let clock = Arc::new(SharedClock::new(48_000, QUANTUM));
+        let (mut engine, mut publisher, mut sender) =
+            engine(Box::new(NullMidi), Arc::new(Faults::new()));
+        engine.set_clock(clock.clone());
+        publisher.send(sine_runtime(0)).unwrap();
+
+        let mut left = vec![0.0; QUANTUM];
+        let mut right = vec![0.0; QUANTUM];
+        // Silence before any voice has started.
+        engine.process(QUANTUM, &mut left, &mut right);
+        assert_eq!(clock.peak(), 0.0);
+
+        sender.push(voice(0, 0, 0, 440.0)).unwrap();
+        engine.process(QUANTUM, &mut left, &mut right);
+        assert!(clock.peak() > 0.0);
+        assert!(clock.peak() <= 1.0);
     }
 
     #[test]

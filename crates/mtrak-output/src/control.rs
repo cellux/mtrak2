@@ -50,6 +50,14 @@ impl AudioControl {
         self.sender.capacity()
     }
 
+    /// The runtime version the audio thread is currently using.
+    ///
+    /// This is the authoritative answer to "which graphs can a trigger name?":
+    /// the host may hold a newer build that has not been handed over yet.
+    pub fn current_runtime(&self) -> Option<Arc<Runtime>> {
+        self.manager.current()
+    }
+
     /// Queues a timestamped command for the audio thread.
     pub fn push(&mut self, command: TimedCommand) -> Result<(), ResourceExhausted> {
         self.sender.push(command)

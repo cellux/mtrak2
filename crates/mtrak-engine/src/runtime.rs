@@ -1422,6 +1422,47 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_plays_a_tune_inside_run_with_waits() {
+        // One call, one poly pool: `run` itself sequences the notes with `wait`,
+        // resuming the coroutine once per beat (TPB 24).
+        let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
+        runtime
+            .load_module(
+                0x54,
+                r#"
+                (local g (graph (mul (sine (input :freq)) (input :amp))))
+                (local pool (poly 4 :oldest g))
+                (local tune [60 64 67])
+                (fn run [ctx a b c]
+                  (each [_ n (ipairs tune)]
+                    (voice pool {:freq (midi->hz n) :amp 0.5})
+                    (wait 1)))
+                "#,
+            )
+            .unwrap();
+        let engine = run(pattern_with_macro(0x54, 0, 0), &runtime);
+        let voices = engine.voices();
+        assert_eq!(voices.len(), 3, "diagnostics: {:?}", engine.diagnostics());
+        // One beat apart, in tune order, all from the one call at row 0.
+        assert_eq!(
+            voices.iter().map(|voice| voice.tick).collect::<Vec<_>>(),
+            vec![0, 24, 48]
+        );
+        let freqs: Vec<f64> = voices
+            .iter()
+            .map(|voice| voice.command.get(0).unwrap())
+            .collect();
+        for (frequency, note) in freqs.iter().zip([60u8, 64, 67]) {
+            assert!((frequency - midi_hz(note)).abs() < 1e-6, "{freqs:?}");
+        }
+        assert!(
+            engine.diagnostics().is_empty(),
+            "{:?}",
+            engine.diagnostics()
+        );
+    }
+
+    #[test]
     fn bare_graph_is_triggerable_as_a_monophonic_pool() {
         let runtime = MacroRuntime::new(MacroLimits::default()).unwrap();
         runtime

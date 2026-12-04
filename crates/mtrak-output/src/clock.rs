@@ -17,6 +17,8 @@ pub struct SharedClock {
     frame: AtomicU64,
     quantum: AtomicU32,
     rate: AtomicU32,
+    /// The peak sample magnitude of the last rendered quantum, as `f32` bits.
+    peak: AtomicU32,
 }
 
 impl SharedClock {
@@ -26,7 +28,18 @@ impl SharedClock {
             frame: AtomicU64::new(0),
             quantum: AtomicU32::new(u32::try_from(quantum.max(1)).unwrap_or(u32::MAX)),
             rate: AtomicU32::new(rate),
+            peak: AtomicU32::new(0),
         }
+    }
+
+    /// Publishes the peak sample magnitude of the quantum just rendered.
+    pub fn publish_peak(&self, peak: f32) {
+        self.peak.store(peak.abs().to_bits(), Ordering::Release);
+    }
+
+    /// The peak sample magnitude of the last rendered quantum.
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak.load(Ordering::Acquire))
     }
 
     /// Publishes the frame at which the next quantum begins.

@@ -19,6 +19,9 @@ pub fn handle_request(
 ) -> ReplResponse {
     match kind {
         ReplRequestKind::Eval(form) => {
+            // Evaluating a form may have any effect, and guessing at one is
+            // unsound, so the transport is stopped first (D6). `/status` is the
+            // read-only route that never touches it (D7).
             app.stop_playback_and_release();
             match session.eval(app, &form) {
                 Ok(value) => success_response(&value),
@@ -72,6 +75,22 @@ fn status_table(lua: &mlua::Lua, app: &App) -> mlua::Result<mlua::Table> {
     table.set("mode", format!("{:?}", app.mode()).to_lowercase())?;
     table.set("dirty", app.is_dirty())?;
     table.set("revision", app.project_revision())?;
+    // The complete diagnostic snapshot, so a client can sample playback without
+    // disturbing it (D7). `/eval` cannot: it stops the transport (D6).
+    table.set("start-row", app.start_row())?;
+    table.set("tick", app.playback_tick())?;
+    table.set("end-tick", app.playback_end_tick())?;
+    table.set("armed", app.playback_armed())?;
+    if let Some(message) = app.message() {
+        table.set("message", message.text.as_str())?;
+        table.set("error", message.is_error)?;
+    }
+    if let Some(reason) = app.stop_reason() {
+        table.set("stop-reason", reason)?;
+    }
+    let audio = app.audio_status();
+    table.set("graphs", crate::api::graphs_table(lua, &audio)?)?;
+    table.set("audio", crate::api::audio_status_table(lua, &audio)?)?;
     Ok(table)
 }
 

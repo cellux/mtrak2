@@ -22,6 +22,8 @@ use mtrak_engine::runtime::{DisplayCtx, DisplayResult};
 use mtrak_engine::scheduler::{Engine, TimedEvent, TimedVoice};
 use mtrak_output::{AudioControl, Command as AudioCommand, OutputNode, TimedCommand};
 
+use crate::audio_status::{AudioStatus, FaultInfo, GraphStatus};
+
 use crate::browser::Browser;
 use crate::chooser::{Chooser, ChooserKind};
 use crate::clipboard::{destination_edit, NibbleClipboard};
@@ -485,6 +487,9 @@ pub struct App {
     /// Absolute tick where the pattern ends; playback stops there even if the
     /// last rows contain no events.
     play_end_tick: u64,
+    /// Why the last playback stop happened, for diagnostics (the REPL). Most
+    /// paths also set the status message; this also covers the silent ones.
+    stop_reason: Option<String>,
     /// Playback captured while command mode pauses the transport.
     command_pause: Option<PlaybackPause>,
 }
@@ -549,6 +554,7 @@ impl App {
             play_start_row: 0,
             playhead: 0,
             play_end_tick: 0,
+            stop_reason: None,
             command_pause: None,
         }
     }
@@ -681,6 +687,77 @@ impl App {
         audio.publish(runtime).map_err(|error| error.to_string())?;
         self.dsp_version = self.dsp_version.saturating_add(1);
         Ok(())
+    }
+
+    /// The DSP runtime the playback side is currently driving, if any.
+    ///
+    /// Rebuilt from the installed macro host, so a diagnostic sees exactly the
+    /// graphs a trigger can name.
+    pub fn dsp_runtime(&self) -> Option<mtrak_dsp::Runtime> {
+        self.macro_host.as_ref()?.runtime(self.dsp_version)
+    }
+
+    /// A snapshot of the audio runtime and DSP graphs for diagnostics.
+    pub fn audio_status(&self) -> AudioStatus {
+        let mut status = AudioStatus {
+            runtime_version: self.dsp_version,
+            ..AudioStatus::default()
+        };
+        if let Some(audio) = self.audio.as_ref() {
+            let clock = audio.clock();
+            status.connected = true;
+            status.frames = clock.now_frames().value();
+            status.quantum = clock.quantum();
+            status.rate = clock.sample_rate();
+            status.peak = clock.peak();
+            status.queue_capacity = audio.queue_capacity();
+            status.queue_used = audio.buffers_used();
+            status.retired_versions = audio.retired_versions();
+            status.faults = audio
+                .faults()
+                .raised()
+                .into_iter()
+                .map(|fault| FaultInfo {
+                    kind: fault.kind(),
+                    message: fault.message(),
+                })
+                .collect();
+        }
+        // Prefer the runtime the audio thread actually has. The host may hold a
+        // newer build (or none at all), and a trigger can only name a graph the
+        // published version carries.
+        let published = self
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.current_runtime());
+        let hosted = self.dsp_runtime();
+        let runtime = published.as_deref().or(hosted.as_ref());
+        if let Some(runtime) = runtime {
+            status.runtime_version = runtime.version();
+            status.graphs = runtime
+                .graphs()
+                .iter()
+                .enumerate()
+                .map(|(id, graph)| GraphStatus {
+                    id: id as u32,
+                    voices: graph.voices(),
+                    mode: graph.mode().name(),
+                    polyphonic: graph.is_polyphonic(),
+                    inputs: graph.compiled().inputs.clone(),
+                    operations: graph.compiled().instructions.len(),
+                    mono_buffers: graph.compiled().mono_buffers,
+                    state_words: graph.compiled().state_words,
+                })
+                .collect();
+        }
+        status
+    }
+
+    /// Clears every raised audio fault (a diagnostic reset).
+    pub fn clear_audio_faults(&self) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.faults().clear();
+        }
     }
 
     /// Installs the macro source used for rendering.
@@ -3206,8 +3283,20 @@ impl App {
             self.code = CodeEditor::from_text(&source);
             self.code_scroll = 0;
         }
+        // A REPL module edit must reach the audio thread, or a trigger for the
+        // new graph is silently dropped.
+        self.adopt_reloaded_runtime();
         self.repl_mark_mutated();
         Ok(())
+    }
+
+    /// Republishes the host's current runtime to the audio thread.
+    ///
+    /// For REPL mutations that reloaded the host themselves (such as a module
+    /// deletion validated against a candidate map); without this the audio
+    /// thread keeps the old graph set.
+    pub fn repl_publish_runtime(&mut self) {
+        self.adopt_reloaded_runtime();
     }
 
     /// Rebuilds and validates the complete macro runtime from the current
@@ -3222,6 +3311,7 @@ impl App {
         };
         self.project_commands = commands;
         self.macros_dirty = false;
+        self.adopt_reloaded_runtime();
         Ok(())
     }
 
@@ -3371,6 +3461,7 @@ impl App {
         }
         // A fresh start should not keep a stale error from a previous stop.
         self.message = None;
+        self.stop_reason = None;
         let tpb = self.project.composition.tpb();
         let row_len = row_ticks(tpb, self.pattern().lpb()).unwrap_or(1) as u64;
         let base = start_row as u64 * row_len;
@@ -3466,11 +3557,13 @@ impl App {
             }
         };
         if let Err(error) = result {
+            self.stop_reason = Some(format!("render error: {error}"));
             self.set_message(format!("playback stopped: {error}"), true);
             self.stop_playback();
             return;
         }
         if let Some(fault) = self.audio.as_ref().and_then(|audio| audio.take_fault()) {
+            self.stop_reason = Some(format!("fault: {}", fault.message()));
             self.set_message(format!("playback stopped: {}", fault.message()), true);
             self.stop_playback();
             return;
@@ -3482,6 +3575,7 @@ impl App {
             .as_ref()
             .and_then(|playback| playback.renderer().engine().diagnostics().last().cloned());
         if let Some(message) = diagnostic {
+            self.stop_reason = Some(format!("diagnostic: {message}"));
             self.set_message(format!("playback stopped: {message}"), true);
             self.stop_playback();
         }
@@ -3524,12 +3618,12 @@ impl App {
 
     /// Whether another pattern is still sounding when this one ends.
     ///
-    /// A trigger starts a child owned by the triggering track, and the engine
-    /// removes a child together with its parent (D-008), so a child cannot
-    /// outlive its parent: the timeline never holds events past the pattern's
-    /// last row. This is therefore always false today. It is kept as a guard so
-    /// that a longer child would not be silenced mid-note if the engine ever
-    /// allows one to outlive its parent.
+    /// A trigger starts a child owned by the triggering track, but since D-032
+    /// the parent's last row no longer tears the child down: a child runs to its
+    /// own final row, which may be past the parent's. Ownership stays a
+    /// back-reference, used for replacement and explicit stops (D-008). Playback
+    /// must therefore cover the whole timeline, not just the main pattern's
+    /// rows, so the end-of-playback release waits for the engine to go idle.
     pub fn other_patterns_playing(&self) -> bool {
         // Only meaningful once the main pattern's rows are done: a macro may
         // have spawned a child that is still active, in which case the engine
@@ -3540,6 +3634,26 @@ impl App {
                 .playback
                 .as_ref()
                 .is_some_and(|playback| !playback.renderer().engine().is_idle())
+    }
+
+    /// The playback cursor in musical ticks (diagnostics).
+    pub fn playback_tick(&self) -> u64 {
+        self.play_tick
+    }
+
+    /// The tick at which the selected main ends (diagnostics).
+    pub fn playback_end_tick(&self) -> u64 {
+        self.play_end_tick
+    }
+
+    /// Whether the render-ahead pipeline is armed (diagnostics).
+    pub fn playback_armed(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    /// Why the last playback stop happened, if it was recorded.
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.stop_reason.as_deref()
     }
 
     /// Stops playback and releases every sounding note.
@@ -3609,6 +3723,10 @@ impl App {
         // child pattern keeps playing past this point, so only release when
         // nothing else is still sounding.
         if self.play_tick >= self.play_end_tick && !self.other_patterns_playing() {
+            self.stop_reason = Some(format!(
+                "end of pattern: tick {} reached {} (row {})",
+                self.play_tick, self.play_end_tick, self.playhead
+            ));
             self.all_notes_off();
             self.stop_playback();
         }
@@ -7443,6 +7561,85 @@ mod tests {
         }
         assert!(peak > 0.0, "the sine voice produced audio");
         assert!(app.playhead > 0, "the playhead advanced");
+    }
+
+    #[test]
+    fn audio_status_reports_the_live_runtime() {
+        // The diagnostic the REPL reads: backend, clock, graphs, and level.
+        let mut app = app_with(4, 1);
+        app.project
+            .composition
+            .pattern_mut(PatternId(0))
+            .unwrap()
+            .set_value(0, 0, Some(MacroCall::new(0x40, 0, 0, 0)));
+        app.set_macro_host(Box::new(VoiceHost));
+
+        let quantum = 256usize;
+        let (control, engine) = mtrak_output::audio_channels(
+            48_000,
+            24,
+            mtrak_output::MAX_QUANTUM,
+            64,
+            64,
+            Box::new(mtrak_output::NullMidi),
+        );
+        app.set_audio(control);
+        let mut backend = mtrak_output::FakeBackend::new(engine, quantum);
+        let quantum_micros = quantum as u64 * 1_000_000 / 48_000;
+
+        // Before any quantum, the backend is connected but the clock is at zero
+        // and the graph is already visible.
+        let idle = app.audio_status();
+        assert!(idle.connected);
+        assert_eq!(idle.frames, 0);
+        assert_eq!(idle.graphs.len(), 1);
+        assert_eq!(idle.graphs[0].inputs, vec!["freq".to_string()]);
+        assert!(idle.fault_kinds().is_empty());
+
+        app.start_playback();
+        for _ in 0..40 {
+            backend.run_quantum();
+            app.tick_playback(quantum_micros);
+        }
+        let status = app.audio_status();
+        assert!(status.frames > 0, "the clock advanced");
+        assert_eq!(status.quantum, quantum);
+        assert_eq!(status.rate, 48_000);
+        assert!(status.peak > 0.0, "the level meter saw the sine voice");
+        assert!(status.fault_kinds().is_empty());
+    }
+
+    #[test]
+    fn a_repl_module_edit_publishes_the_new_runtime() {
+        // Regression: `macros.create`/`update` reloaded the host but never
+        // handed the new graphs to the audio thread, so a trigger for the new
+        // module was silently dropped.
+        let mut app = app_with(4, 1);
+        app.set_macro_host(Box::new(VoiceHost));
+        let (control, engine) = mtrak_output::audio_channels(
+            48_000,
+            24,
+            mtrak_output::MAX_QUANTUM,
+            64,
+            64,
+            Box::new(mtrak_output::NullMidi),
+        );
+        app.set_audio(control);
+        let _backend = mtrak_output::FakeBackend::new(engine, 256);
+
+        assert_eq!(app.audio_status().runtime_version, 0);
+        let revision = app.project_revision();
+        app.repl_apply_module_source(0x40, "(fn run [ctx] nil)".to_string())
+            .unwrap();
+        // A module edit marks the project mutated (dirty + revision), so the
+        // unsaved-changes prompt and any revision watcher see it.
+        assert!(
+            app.project_revision() > revision,
+            "a module edit marks the project mutated"
+        );
+        assert_eq!(app.dsp_version, 1, "the edit published a new version");
+        assert_eq!(app.audio_status().runtime_version, 1);
+        assert!(!app.audio_status().graphs.is_empty());
     }
 
     struct DiagMacro {

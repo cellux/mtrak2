@@ -55,6 +55,21 @@ mod tests {
     }
 
     #[test]
+    fn audio_api_exists_and_reports_no_backend() {
+        let mut app = test_app();
+        let mut session = ReplSession::new().unwrap();
+        let connected = eval_string(&mut session, &mut app, "(mtrak.audio.connected?)");
+        assert_eq!(connected.trim(), "false", "{connected}");
+        let status = eval_string(&mut session, &mut app, "(mtrak.audio.status)");
+        assert!(status.contains("connected"), "{status}");
+        assert!(!status.contains("error"), "{status}");
+        let faults = eval_string(&mut session, &mut app, "(mtrak.audio.faults)");
+        assert!(!faults.contains("error"), "{faults}");
+        let help = eval_string(&mut session, &mut app, "(mtrak.help)");
+        assert!(help.contains("audio"), "{help}");
+    }
+
+    #[test]
     fn patterns_api_lists_and_creates() {
         let mut app = test_app();
         let mut session = ReplSession::new().unwrap();
@@ -752,18 +767,44 @@ mod tests {
     }
 
     #[test]
-    fn eval_stops_playback() {
+    fn eval_always_stops_playback() {
+        // D6: an eval may have any effect, and guessing is unsound, so it always
+        // stops the transport first -- mutating or not.
+        for form in [
+            "(+ 1 2)",
+            "(mtrak.project.bpm)",
+            "(mtrak.project.set-bpm 140)",
+        ] {
+            let mut app = test_app();
+            let mut session = ReplSession::new().unwrap();
+            app.start_playback();
+            assert!(app.is_playing());
+            let response = crate::handle_request(
+                &mut session,
+                &mut app,
+                crate::ReplRequestKind::Eval(form.to_string()),
+            );
+            assert_eq!(response.status, 200, "{form}");
+            assert!(!app.is_playing(), "eval {form} stops playback");
+        }
+    }
+
+    #[test]
+    fn status_never_stops_playback() {
+        // D7: `/status` is the read-only sample route, so a client can watch a
+        // playing transport without ending it.
         let mut app = test_app();
         let mut session = ReplSession::new().unwrap();
         app.start_playback();
         assert!(app.is_playing());
-        let response = crate::handle_request(
-            &mut session,
-            &mut app,
-            crate::ReplRequestKind::Eval("(+ 1 2)".to_string()),
-        );
+        let response =
+            crate::handle_request(&mut session, &mut app, crate::ReplRequestKind::Status);
         assert_eq!(response.status, 200);
-        assert!(!app.is_playing());
+        assert!(app.is_playing(), "status must not stop the transport");
+        let value = &response.body["value"];
+        assert_eq!(value["playing"], serde_json::json!(true));
+        assert!(value.get("audio").is_some(), "status carries audio");
+        assert!(value.get("graphs").is_some(), "status carries graphs");
     }
 
     #[test]
