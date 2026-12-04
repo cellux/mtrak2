@@ -27,6 +27,10 @@ use crate::MAX_QUANTUM;
 
 const FRAME_BYTES: usize = 8;
 
+/// The latency requested from the graph ("frames/rate"): a small quantum so
+/// live audition is not quantised to a coarse fallback period.
+const LATENCY: &str = "256/48000";
+
 struct AudioState {
     engine: AudioEngine,
     left: Vec<f32>,
@@ -160,6 +164,13 @@ impl PipeWireNode {
                 *pw::keys::MEDIA_CATEGORY => "Playback",
                 *pw::keys::AUDIO_CHANNELS => "2",
                 *pw::keys::NODE_NAME => "mtrak",
+                // Keep the node processing while playback is stopped, so the
+                // sample clock keeps running and live audition is not timestamped
+                // against a frozen clock.
+                *pw::keys::NODE_PAUSE_ON_IDLE => "false",
+                // Declare a low latency so the graph runs our node at a small
+                // quantum rather than the 8192-frame fallback period.
+                *pw::keys::NODE_LATENCY => LATENCY,
             },
         )
         .map_err(unavailable)?;
@@ -203,6 +214,11 @@ impl PipeWireNode {
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
+                // The graph asks for `requested` frames each cycle; the buffer
+                // allocation (`data().len()`) can be much larger. Producing the
+                // whole allocation made our stream run at the buffer size (a
+                // 8192-frame / 170 ms period) instead of the quantum.
+                let requested = usize::try_from(buffer.requested()).unwrap_or(0);
                 let datas = buffer.datas_mut();
                 let Some(data) = datas.first_mut() else {
                     return;
@@ -210,7 +226,10 @@ impl PipeWireNode {
                 let Some(bytes) = data.data() else {
                     return;
                 };
-                let frames = (bytes.len() / FRAME_BYTES).min(MAX_QUANTUM);
+                let capacity = bytes.len() / FRAME_BYTES;
+                let frames = (if requested == 0 { capacity } else { requested })
+                    .min(capacity)
+                    .min(MAX_QUANTUM);
                 {
                     let left = &mut state.left[..frames];
                     let right = &mut state.right[..frames];
@@ -256,6 +275,8 @@ impl PipeWireNode {
                 *pw::keys::MEDIA_ROLE => "Music",
                 *pw::keys::MEDIA_CATEGORY => "Playback",
                 *pw::keys::NODE_NAME => "mtrak",
+                *pw::keys::NODE_PAUSE_ON_IDLE => "false",
+                *pw::keys::NODE_LATENCY => LATENCY,
             },
         )
         .map_err(unavailable)?;

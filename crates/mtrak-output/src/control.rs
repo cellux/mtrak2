@@ -192,6 +192,40 @@ mod tests {
     }
 
     #[test]
+    fn live_midi_presses_between_cycles_share_one_frame() {
+        use crate::midi::RecordingMidi;
+        use mtrak_core::event::{ChannelKind, ChannelMessage, Event};
+
+        let port = RecordingMidi::new();
+        let handle = port.clone();
+        let (mut control, mut engine) = audio_channels(48_000, 24, 64, 64, 8, Box::new(port));
+        let mut left = vec![0.0; 64];
+        let mut right = vec![0.0; 64];
+        // One cycle, so the shared clock has a frame to report.
+        engine.process(64, &mut left, &mut right);
+
+        // Four key presses arrive before the next audio callback. `now_frames()`
+        // has not changed, so they all collapse onto the same frame — this is
+        // the quantisation the user hears in PLAY mode.
+        for note in 60..64u8 {
+            control.send_midi(&Event::Channel(ChannelMessage::with_data(
+                ChannelKind::NoteOn,
+                0,
+                note,
+                Some(100),
+            )));
+        }
+        engine.process(64, &mut left, &mut right);
+
+        let sent = handle.sent();
+        assert_eq!(sent.len(), 4);
+        assert!(
+            sent.iter().all(|(offset, _)| *offset == 0),
+            "all presses land at the start of one cycle: {sent:?}"
+        );
+    }
+
+    #[test]
     fn the_buffer_budget_can_be_raised_but_not_under_used() {
         let (mut control, mut engine) = audio_channels(48_000, 24, 64, 16, 8, Box::new(NullMidi));
         control.publish(runtime(0)).unwrap();

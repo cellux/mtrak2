@@ -30,11 +30,23 @@ fn main() {
             ))
             .unwrap();
     }
-    // Report any real-time fault after a moment, then exit.
+    // Report the clock behaviour and any real-time fault, then exit.
     let faults = control.faults_handle();
+    let clock = control.clock();
     std::thread::spawn(move || {
+        use mtrak_output::OutputNode;
+        use std::time::Instant;
+        let start = Instant::now();
         std::thread::sleep(std::time::Duration::from_secs(3));
-        println!("faults: {:?}", faults.peek());
+        let elapsed = start.elapsed().as_secs_f64();
+        let frames = clock.now_frames().value() as f64;
+        println!(
+            "faults: {:?} | quantum: {} | frames: {:.0} | frames/sec: {:.0}",
+            faults.peek(),
+            clock.quantum(),
+            frames,
+            frames / elapsed,
+        );
         std::process::exit(0);
     });
 

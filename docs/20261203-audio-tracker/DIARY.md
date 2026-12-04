@@ -474,19 +474,56 @@ not proactively report the lost core connection, so the plan's "a PipeWire
 disconnect stops playback" is not yet met. Detecting it needs an explicit core
 connection listener or a periodic round-trip, not just the stream's state.
 
+## 2026-12-04 — Fix: the stream produced the whole buffer, not the quantum
+
+Crate: `mtrak-output` (found in the user's manual pass: live audition in PLAY
+mode was audibly quantised to a coarse grid, and `clock.force-quantum` did not
+change it).
+
+The process callback computed the frame count from the buffer *allocation*:
+
+```rust
+let frames = bytes.len() / FRAME_BYTES; // data().len() == the whole buffer
+```
+
+`data()` is the mapped buffer, which PipeWire sizes to the maximum (here 8192
+frames), not the frames the graph asks for this cycle. Claiming to have produced
+the whole allocation made PipeWire pace our stream at 8192 frames — a 170 ms
+period — independent of the real quantum, which is why the graph's quantum
+setting had no effect on playback.
+
+Diagnosed with a temporary status-bar + stderr readout of the audio frame at each
+key press, its deltas since the previous press, and the emitted MIDI frame: `df`
+was always a multiple of 8192 and `rate` ≈ 48 000, i.e. one 8192-frame step per
+cycle in real time.
+
+- The `pipewire` dependency now enables `v0_3_49` so `Buffer::requested()` (the
+  frames the graph asks for) is available; the callback produces exactly that
+  (falling back to the allocation when the server reports 0).
+- Both streams set `node.pause-on-idle = false` (the plan requires the node to
+  keep rendering silence while stopped) and request `node.latency =
+  "256/48000"` for low-latency live audition.
+- The temporary diagnostic (status-bar/`eprintln`) and the `SharedClock`
+  `last_midi` hook it used were removed afterwards.
+
+Proof: `cargo test --workspace` (562 passed), fmt, clippy clean; the user
+confirmed the audible grid is gone.
+
 ## HANDOFF
 
-The milestone is built end to end and the full gate is green (561 tests,
-`clippy -D warnings`, `fmt --check`). What remains, plus one gap found in the
-manual pass:
+The milestone is built end to end and the full gate is green (562 tests,
+`clippy -D warnings`, `fmt --check`). What remains:
 
-- **Real disconnect detection.** Killing the daemon does not raise a fault today
-  (see above); the stream never transitions to `Error` on its own. Needs a core
-  listener or a keepalive round-trip.
+- **Real disconnect detection.** Killing the daemon does not raise a fault today;
+  the stream never transitions to `Error` on its own. Needs a core listener or a
+  keepalive round-trip.
 - **Live-device checks.** The native audio and MIDI nodes, sample-rate/quantum
   renegotiation, and the startup timeout against a real daemon/session manager.
   The fault record and pod encoding are unit-tested, and the engine→bridge→stream
   path was verified against a local `pipewire` daemon.
+- **Audition latency is a graph-wide decision.** `node.latency = "256/48000"` on
+  our streams asks PipeWire to run the graph at ~5 ms; if that ever causes xruns
+  on a slow device it can be relaxed.
 - **Anything else the manual pass turns up** in the audio path — the seams to
   look at are `pipewire_backend.rs` and the app's `advance_playback`.
 

@@ -20,6 +20,8 @@ rtrb.workspace = true
 [dependencies.pipewire]
 version = "0.10"
 optional = true
+# `Buffer::requested()` (the frames the graph asks for each cycle) needs 0.3.49.
+features = ["v0_3_49"]
 
 [dev-dependencies]
 allocation-counter = "0.8"
